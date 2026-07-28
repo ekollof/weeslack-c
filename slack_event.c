@@ -53,15 +53,41 @@ static int g_history_auto_download = 0;
 static int g_force_print_with_files = 0;
 
 /*
+ * When set, try_icat runs /icat immediately (timer / phase-2 context) so Kitty
+ * places graphics under the just-printed [file] line. When clear, /icat is
+ * deferred one tick (safe under nested Python / mid-handler). Only set around
+ * a tight print+/icat loop — never across async waits.
+ */
+static int g_icat_immediate = 0;
+
+/* Batch cache paint job; gate may resume it after a prep batch. */
+struct t_slack_hist_paint
+{
+    struct t_weeslack_workspace *workspace;
+    struct t_slack_channel *channel;
+    struct t_slack_history_ctx *ctx;
+    struct json_object **msgs;
+    int count;
+    int index;
+    int allow_downloads;
+    char *req_latest;
+    char *req_oldest;
+    /* dig-older repaint: catch-up after full paint (no ctx). */
+    int catchup_after;
+    /* 0 = "loaded N from cache"; 1 = "history N (sorted, deduped)". */
+    int footer_kind;
+};
+
+/*
  * Pre-download gate: fetch files first, then print + /icat under each [file].
  *
  * Paths:
  *  - ctx: API history flush
  *  - live_msg + live_channel: live file-share defer
- *  - paint_msgs + paint_channel: cache seed / dig-older repaint
+ *  - paint_msgs + paint_channel: one cache-seed / dig-older batch
  *
  * Kitty -print_immediately only places graphics at the current buffer end,
- * so every bulk path must finish downloads before printing any lines.
+ * so bulk paths finish downloads for a batch before printing that batch.
  */
 struct t_slack_hist_gate
 {
@@ -81,6 +107,8 @@ struct t_slack_hist_gate
     char *req_oldest;
     /* After dig-older repaint: catch up messages newer than cache tip. */
     int catchup_after_paint;
+    /* After this batch's phase-2: continue batched hist_paint (not freed). */
+    struct t_slack_hist_paint *resume_paint;
     int remaining;
 };
 
@@ -94,6 +122,9 @@ static int slack_event_history_prep_message_files(
     struct json_object *msg_json,
     struct t_gui_buffer *buffer,
     struct t_slack_hist_gate *gate);
+static void slack_event_hist_paint_free(struct t_slack_hist_paint *p);
+static int slack_event_hist_paint_cb(const void *pointer, void *data,
+                                     int remaining_calls);
 static int slack_event_history_request(struct t_weeslack_workspace *workspace,
                                         struct t_slack_history_ctx *ctx,
                                         const char *cursor,
@@ -4613,10 +4644,11 @@ slack_event_history_phase2_print(struct t_slack_hist_gate *gate)
         return;
     }
 
-    /* Cache seed / dig-older repaint: paint_msgs owned by gate when free_paint. */
+    /* Cache seed / dig-older batch: paint_msgs owned by gate when free_paint. */
     if (gate->paint_msgs && gate->paint_channel)
     {
         struct t_slack_history_ctx *cont = gate->continue_ctx;
+        struct t_slack_hist_paint *resume = gate->resume_paint;
         char *req_latest = gate->req_latest;
         char *req_oldest = gate->req_oldest;
         char *footer = gate->paint_footer;
@@ -4625,9 +4657,13 @@ slack_event_history_phase2_print(struct t_slack_hist_gate *gate)
         int do_free = gate->free_paint_msgs;
         int do_catchup = gate->catchup_after_paint;
         struct t_slack_channel *pch = gate->paint_channel;
+        int prev_imm;
 
         prev_auto_dl = g_history_auto_download;
+        prev_imm = g_icat_immediate;
         g_history_auto_download = 1;
+        /* Timer/gate context: inline /icat under each [file] (not deferred). */
+        g_icat_immediate = 1;
         for (i = 0; i < count; i++)
         {
             if (msgs[i])
@@ -4636,6 +4672,7 @@ slack_event_history_phase2_print(struct t_slack_hist_gate *gate)
                 loaded++;
             }
         }
+        g_icat_immediate = prev_imm;
         g_history_auto_download = prev_auto_dl;
 
         if (footer && pch->buffer)
@@ -4656,6 +4693,21 @@ slack_event_history_phase2_print(struct t_slack_hist_gate *gate)
         }
         free(footer);
         free(gate);
+
+        /* Batched seed/repaint: more messages or footer+API via hist_paint. */
+        if (resume)
+        {
+            if (!weechat_hook_timer(1, 0, 1, &slack_event_hist_paint_cb,
+                                     resume, NULL))
+            {
+                if (resume->channel)
+                    resume->channel->history_state = 0;
+                slack_event_hist_paint_free(resume);
+            }
+            free(req_latest);
+            free(req_oldest);
+            return;
+        }
 
         if (cont)
         {
@@ -4687,21 +4739,29 @@ slack_event_history_phase2_print(struct t_slack_hist_gate *gate)
 
     prev_auto_dl = g_history_auto_download;
     g_history_auto_download = 1;
-
-    if (ctx && ctx->msg_count > 1)
-        qsort(ctx->msgs, (size_t)ctx->msg_count, sizeof(ctx->msgs[0]),
-              slack_event_history_msg_ts_cmp);
-
-    if (ctx)
     {
-        for (i = 0; i < ctx->msg_count; i++)
+        int prev_imm = g_icat_immediate;
+
+        g_icat_immediate = 1;
+
+        if (ctx && ctx->msg_count > 1)
+            qsort(ctx->msgs, (size_t)ctx->msg_count, sizeof(ctx->msgs[0]),
+                  slack_event_history_msg_ts_cmp);
+
+        if (ctx)
         {
-            if (ctx->msgs[i])
+            for (i = 0; i < ctx->msg_count; i++)
             {
-                slack_event_handle_message(workspace, channel, ctx->msgs[i], 1);
-                loaded++;
+                if (ctx->msgs[i])
+                {
+                    slack_event_handle_message(workspace, channel,
+                                                ctx->msgs[i], 1);
+                    loaded++;
+                }
             }
         }
+
+        g_icat_immediate = prev_imm;
     }
 
     g_history_auto_download = prev_auto_dl;
@@ -4754,8 +4814,7 @@ slack_event_channel_free_messages(struct t_slack_channel *channel)
 /*
  * dig_older final pass: API wrote older msgs into LMDB; clear buffer and
  * repaint full cache oldest→newest so order is correct and unique by ts.
- * With allow_downloads: two-phase (fetch files, then print+/icat) so Kitty
- * lines sit under each [file], not at the buffer end.
+ * With allow_downloads: batched prep+print+/icat (same as cache seed).
  * catchup_after: after paint, fetch messages newer than the cache tip.
  */
 static void
@@ -4767,6 +4826,7 @@ slack_event_history_repaint_from_cache(struct t_weeslack_workspace *workspace,
     struct json_object **cached = NULL;
     char *max_ts = NULL, *min_ts = NULL;
     int n, i, lim, prev_dl;
+    struct t_slack_hist_paint *paint;
 
     if (!workspace || !channel || !channel->id || !channel->buffer)
         return;
@@ -4792,27 +4852,64 @@ slack_event_history_repaint_from_cache(struct t_weeslack_workspace *workspace,
         return;
     }
 
-    /*
-     * Paint immediately (do not wait for attachment downloads). Waiting on
-     * every image made dig-older / rehistory look like history never loaded.
-     */
-    prev_dl = g_history_auto_download;
-    g_history_auto_download = allow_downloads ? 1 : 0;
-    for (i = 0; i < n; i++)
+    /* Text-only: paint immediately (no download wait). */
+    if (!allow_downloads)
     {
-        if (cached[i])
+        prev_dl = g_history_auto_download;
+        g_history_auto_download = 0;
+        for (i = 0; i < n; i++)
         {
-            slack_event_handle_message(workspace, channel, cached[i], 1);
-            json_object_put(cached[i]);
+            if (cached[i])
+            {
+                slack_event_handle_message(workspace, channel, cached[i], 1);
+                json_object_put(cached[i]);
+            }
         }
+        g_history_auto_download = prev_dl;
+        free(cached);
+        weechat_printf(channel->buffer,
+                        "%s--- history %d messages (sorted, deduped) ---%s",
+                        weechat_prefix("network"), n, weechat_color("reset"));
+        if (catchup_after)
+            slack_event_fetch_history_catchup(workspace, channel, 1);
+        return;
     }
-    g_history_auto_download = prev_dl;
-    free(cached);
-    weechat_printf(channel->buffer,
-                    "%s--- history %d messages (sorted, deduped) ---%s",
-                    weechat_prefix("network"), n, weechat_color("reset"));
-    if (catchup_after)
-        slack_event_fetch_history_catchup(workspace, channel, 1);
+
+    /* Previews: batched hist_paint (prep gate + immediate /icat per batch). */
+    paint = calloc(1, sizeof(*paint));
+    if (!paint)
+    {
+        prev_dl = g_history_auto_download;
+        g_history_auto_download = 0;
+        for (i = 0; i < n; i++)
+        {
+            if (cached[i])
+            {
+                slack_event_handle_message(workspace, channel, cached[i], 1);
+                json_object_put(cached[i]);
+            }
+        }
+        g_history_auto_download = prev_dl;
+        free(cached);
+        if (catchup_after)
+            slack_event_fetch_history_catchup(workspace, channel, 1);
+        return;
+    }
+    paint->workspace = workspace;
+    paint->channel = channel;
+    paint->ctx = NULL;
+    paint->msgs = cached;
+    paint->count = n;
+    paint->index = 0;
+    paint->allow_downloads = 1;
+    paint->catchup_after = catchup_after ? 1 : 0;
+    paint->footer_kind = 1; /* "history N messages (sorted, deduped)" */
+    if (!weechat_hook_timer(1, 0, 1, &slack_event_hist_paint_cb, paint, NULL))
+    {
+        slack_event_hist_paint_free(paint);
+        if (catchup_after)
+            slack_event_fetch_history_catchup(workspace, channel, 1);
+    }
 }
 
 static void
@@ -4820,7 +4917,6 @@ slack_event_history_flush(struct t_weeslack_workspace *workspace,
                           struct t_slack_history_ctx *ctx)
 {
     struct t_slack_channel *channel;
-    struct t_slack_hist_gate *gate;
     int i;
 
     if (!ctx)
@@ -4861,11 +4957,11 @@ slack_event_history_flush(struct t_weeslack_workspace *workspace,
     }
 
     /*
-     * Without downloads: print immediately (old path).
-     * With downloads: fetch files first (no /icat), then print+icat so
-     * Kitty lines sit under each [file] link instead of at buffer end.
+     * API history pages always print text-only. Inline previews run on the
+     * batched cache seed / dig-older repaint path (prep gate + immediate
+     * /icat, max SLACK_HIST_PAINT_BATCH msgs). Dumping a full page with
+     * downloads+/icat here re-introduced SEGV under buflist/trigger.
      */
-    if (!ctx->allow_downloads || !channel || !channel->buffer)
     {
         int prev_auto_dl = g_history_auto_download;
         int loaded = 0;
@@ -4899,33 +4995,7 @@ slack_event_history_flush(struct t_weeslack_workspace *workspace,
             channel->history_retries = 0;
         }
         slack_event_history_ctx_free(ctx);
-        return;
     }
-
-    gate = calloc(1, sizeof(*gate));
-    if (!gate)
-    {
-        ctx->allow_downloads = 0;
-        slack_event_history_flush(workspace, ctx);
-        return;
-    }
-    gate->workspace = workspace;
-    gate->ctx = ctx;
-    /*
-     * Hold remaining at 1 while starting jobs so early completions cannot
-     * run phase 2 before all prep downloads are registered.
-     */
-    gate->remaining = 1;
-
-    for (i = 0; i < ctx->msg_count; i++)
-    {
-        if (ctx->msgs[i])
-            slack_event_history_prep_message_files(
-                workspace, channel, ctx->msgs[i], channel->buffer, gate);
-    }
-
-    /* Release the hold; if nothing was queued, print now. */
-    slack_event_hist_gate_done_one(gate);
 }
 
 static void slack_event_history_cb(struct t_weeslack_workspace *workspace,
@@ -5237,24 +5307,11 @@ slack_event_history_ensure_buffer(struct t_slack_channel *channel)
 }
 
 /*
- * Batched cache paint: dump at most SLACK_HIST_PAINT_BATCH messages per timer
- * tick so WeeChat (buflist/logger/trigger) can breathe. Crashes were seen when
- * painting 200–500 lines in one call from history_start.
+ * Batched cache paint: at most SLACK_HIST_PAINT_BATCH messages per timer tick
+ * so WeeChat (buflist/logger/trigger) can breathe. With allow_downloads each
+ * batch prefetches files then prints with immediate /icat under each [file].
  */
 enum { SLACK_HIST_PAINT_BATCH = 20 };
-
-struct t_slack_hist_paint
-{
-    struct t_weeslack_workspace *workspace;
-    struct t_slack_channel *channel;
-    struct t_slack_history_ctx *ctx;
-    struct json_object **msgs;
-    int count;
-    int index;
-    int allow_downloads;
-    char *req_latest;
-    char *req_oldest;
-};
 
 static void
 slack_event_hist_paint_free(struct t_slack_hist_paint *p)
@@ -5279,13 +5336,84 @@ slack_event_hist_paint_free(struct t_slack_hist_paint *p)
     free(p);
 }
 
+/* Finish hist_paint: footer, optional API / catch-up, free job. */
+static void
+slack_event_hist_paint_finish(struct t_slack_hist_paint *p)
+{
+    struct t_weeslack_workspace *ws;
+    struct t_slack_history_ctx *ctx;
+    struct t_slack_channel *ch;
+    char *req_latest, *req_oldest;
+    int catchup_after, footer_kind, count;
+
+    if (!p)
+        return;
+
+    ws = p->workspace;
+    ch = p->channel;
+    ctx = p->ctx;
+    p->ctx = NULL;
+    req_latest = p->req_latest;
+    p->req_latest = NULL;
+    req_oldest = p->req_oldest;
+    p->req_oldest = NULL;
+    catchup_after = p->catchup_after;
+    footer_kind = p->footer_kind;
+    count = p->count;
+    free(p->msgs);
+    p->msgs = NULL;
+    free(p);
+
+    if (ch && ch->buffer && count > 0)
+    {
+        if (footer_kind == 1)
+            weechat_printf(ch->buffer,
+                            "%s--- history %d messages (sorted, deduped) ---%s",
+                            weechat_prefix("network"), count,
+                            weechat_color("reset"));
+        else
+            weechat_printf(ch->buffer,
+                            "%s--- loaded %d messages from cache ---%s",
+                            weechat_prefix("network"), count,
+                            weechat_color("reset"));
+    }
+
+    if (ctx)
+    {
+        /*
+         * Cache seed already did prep+/icat in batches. API catch-up / dig
+         * pages stay text-only so we do not download whole pages mid-focus.
+         * Live RTM still auto-downloads. Dig-older final repaint re-enables
+         * previews via repaint_from_cache(allow_downloads).
+         */
+        ctx->allow_downloads = 0;
+        if (!slack_event_history_request(ws, ctx, NULL, req_latest, req_oldest))
+        {
+            if (ctx->channel)
+            {
+                ctx->channel->history_state = 3;
+                ctx->channel->history_retries = 0;
+            }
+            slack_event_history_ctx_free(ctx);
+        }
+        free(req_latest);
+        free(req_oldest);
+        return;
+    }
+
+    free(req_latest);
+    free(req_oldest);
+    if (catchup_after && ws && ch)
+        slack_event_fetch_history_catchup(ws, ch, 1);
+}
+
 static int
 slack_event_hist_paint_cb(const void *pointer, void *data, int remaining_calls)
 {
     struct t_slack_hist_paint *p = (void *)pointer;
-    int n, prev_dl;
-    struct t_slack_history_ctx *ctx;
-    char *req_latest, *req_oldest;
+    int n, prev_dl, prev_imm, batch_end, bi;
+    struct t_slack_hist_gate *gate;
+    struct json_object **batch_msgs;
 
     (void)data;
     (void)remaining_calls;
@@ -5302,74 +5430,127 @@ slack_event_hist_paint_cb(const void *pointer, void *data, int remaining_calls)
         return WEECHAT_RC_OK;
     }
 
-    prev_dl = g_history_auto_download;
-    g_history_auto_download = p->allow_downloads ? 1 : 0;
-    n = 0;
-    while (p->index < p->count && n < SLACK_HIST_PAINT_BATCH)
+    if (p->index >= p->count)
     {
-        if (p->msgs[p->index])
-        {
-            slack_event_handle_message(p->workspace, p->channel,
-                                        p->msgs[p->index], 1);
-            json_object_put(p->msgs[p->index]);
-            p->msgs[p->index] = NULL;
-        }
-        p->index++;
-        n++;
-    }
-    g_history_auto_download = prev_dl;
-
-    if (p->index < p->count)
-    {
-        /* One-shot timers only: reschedule next batch */
-        if (!weechat_hook_timer(1, 0, 1, &slack_event_hist_paint_cb, p, NULL))
-        {
-            if (p->channel)
-                p->channel->history_state = 0;
-            slack_event_hist_paint_free(p);
-        }
+        slack_event_hist_paint_finish(p);
         return WEECHAT_RC_OK;
     }
 
-    /* Finished painting — footer + API catch-up/dig-older */
-    if (p->channel->buffer && p->count > 0)
+    /* Text-only: print a batch and reschedule (no download / icat). */
+    if (!p->allow_downloads)
     {
-        weechat_printf(p->channel->buffer,
-                        "%s--- loaded %d messages from cache ---%s",
-                        weechat_prefix("network"), p->count,
-                        weechat_color("reset"));
-    }
-
-    {
-        struct t_weeslack_workspace *ws = p->workspace;
-
-        ctx = p->ctx;
-        p->ctx = NULL; /* ownership moves to API / free below */
-        req_latest = p->req_latest;
-        p->req_latest = NULL;
-        req_oldest = p->req_oldest;
-        p->req_oldest = NULL;
-        free(p->msgs);
-        p->msgs = NULL;
-        free(p);
-        p = NULL;
-
-        if (!ctx)
-            return WEECHAT_RC_OK;
-
-        if (!slack_event_history_request(ws, ctx, NULL, req_latest, req_oldest))
+        prev_dl = g_history_auto_download;
+        g_history_auto_download = 0;
+        n = 0;
+        while (p->index < p->count && n < SLACK_HIST_PAINT_BATCH)
         {
-            /* request failed: mark done if we already painted */
-            if (ctx->channel)
+            if (p->msgs[p->index])
             {
-                ctx->channel->history_state = 3;
-                ctx->channel->history_retries = 0;
+                slack_event_handle_message(p->workspace, p->channel,
+                                            p->msgs[p->index], 1);
+                json_object_put(p->msgs[p->index]);
+                p->msgs[p->index] = NULL;
             }
-            slack_event_history_ctx_free(ctx);
+            p->index++;
+            n++;
         }
-        free(req_latest);
-        free(req_oldest);
+        g_history_auto_download = prev_dl;
+
+        if (p->index < p->count)
+        {
+            if (!weechat_hook_timer(1, 0, 1, &slack_event_hist_paint_cb,
+                                     p, NULL))
+            {
+                if (p->channel)
+                    p->channel->history_state = 0;
+                slack_event_hist_paint_free(p);
+            }
+        }
+        else
+            slack_event_hist_paint_finish(p);
+        return WEECHAT_RC_OK;
     }
+
+    /*
+     * Previews: prep files for this batch, then phase2 prints with immediate
+     * /icat. resume_paint continues the job after the gate completes.
+     */
+    batch_end = p->index + SLACK_HIST_PAINT_BATCH;
+    if (batch_end > p->count)
+        batch_end = p->count;
+    n = batch_end - p->index;
+    if (n <= 0)
+    {
+        slack_event_hist_paint_finish(p);
+        return WEECHAT_RC_OK;
+    }
+
+    batch_msgs = calloc((size_t)n, sizeof(*batch_msgs));
+    gate = calloc(1, sizeof(*gate));
+    if (!batch_msgs || !gate)
+    {
+        free(batch_msgs);
+        free(gate);
+        /* Fall back: text-only for this batch (keep advancing). */
+        prev_dl = g_history_auto_download;
+        prev_imm = g_icat_immediate;
+        g_history_auto_download = 0;
+        g_icat_immediate = 0;
+        while (p->index < batch_end)
+        {
+            if (p->msgs[p->index])
+            {
+                slack_event_handle_message(p->workspace, p->channel,
+                                            p->msgs[p->index], 1);
+                json_object_put(p->msgs[p->index]);
+                p->msgs[p->index] = NULL;
+            }
+            p->index++;
+        }
+        g_history_auto_download = prev_dl;
+        g_icat_immediate = prev_imm;
+        if (p->index < p->count)
+        {
+            if (!weechat_hook_timer(1, 0, 1, &slack_event_hist_paint_cb,
+                                     p, NULL))
+            {
+                if (p->channel)
+                    p->channel->history_state = 0;
+                slack_event_hist_paint_free(p);
+            }
+        }
+        else
+            slack_event_hist_paint_finish(p);
+        return WEECHAT_RC_OK;
+    }
+
+    bi = 0;
+    while (p->index < batch_end)
+    {
+        if (p->msgs[p->index])
+        {
+            batch_msgs[bi++] = p->msgs[p->index];
+            p->msgs[p->index] = NULL;
+        }
+        p->index++;
+    }
+
+    gate->workspace = p->workspace;
+    gate->paint_channel = p->channel;
+    gate->paint_msgs = batch_msgs;
+    gate->paint_count = bi;
+    gate->free_paint_msgs = 1;
+    gate->resume_paint = p;
+    gate->remaining = 1;
+    for (n = 0; n < bi; n++)
+    {
+        if (batch_msgs[n])
+            slack_event_history_prep_message_files(
+                p->workspace, p->channel, batch_msgs[n],
+                p->channel->buffer, gate);
+    }
+    /* Releases hold; phase2 prints (immediate icat) then resumes paint. */
+    slack_event_hist_gate_done_one(gate);
     return WEECHAT_RC_OK;
 }
 
@@ -5503,6 +5684,8 @@ slack_event_history_start(struct t_weeslack_workspace *workspace,
                     ? strdup(req_latest) : NULL;
                 paint->req_oldest = (req_oldest && req_oldest[0])
                     ? strdup(req_oldest) : NULL;
+                paint->catchup_after = 0;
+                paint->footer_kind = 0;
                 cached = NULL;
                 free(max_ts);
                 free(min_ts);
@@ -5644,14 +5827,14 @@ slack_event_fetch_history(struct t_weeslack_workspace *workspace,
         return;
 
     /*
-     * Focus / lazy load: text (+ API) only. Defer off buffer_switch so
-     * buflist/trigger are not reentered mid-signal. Live RTM still
-     * auto-downloads.
+     * Focus / lazy load: cache seed with file prep + inline /icat (batched),
+     * then text-only API catch-up. Defer off buffer_switch so buflist/trigger
+     * are not reentered mid-signal. Background/catch-up stay text-only.
      */
     if (channel->type == SLACK_CHANNEL_TYPE_THREAD)
         slack_event_history_start_deferred(workspace, channel, 1, 0, 0, 0);
     else
-        slack_event_history_start_deferred(workspace, channel, 0, 0, 0, 0);
+        slack_event_history_start_deferred(workspace, channel, 0, 0, 1, 0);
 }
 
 /*
@@ -5795,11 +5978,11 @@ slack_event_fetch_history_force(struct t_weeslack_workspace *workspace,
     if (pages > SLACK_HISTORY_MAX_PAGES_SOFT)
         pages = SLACK_HISTORY_MAX_PAGES_SOFT;
 
-    /* allow_downloads=0: text history only (see fetch_history comment). */
+    /* allow_downloads=1: batched prep + inline /icat on dig-older repaint. */
     if (channel->type == SLACK_CHANNEL_TYPE_THREAD)
         slack_event_history_start_deferred(workspace, channel, 1, pages, 0, 0);
     else
-        slack_event_history_start_deferred(workspace, channel, 0, pages, 0, 1);
+        slack_event_history_start_deferred(workspace, channel, 0, pages, 1, 1);
 }
 
 void
@@ -9380,6 +9563,17 @@ slack_event_try_icat_preview(struct t_gui_buffer *buffer, const char *path,
     snprintf(cmd, sizeof(cmd),
              "/icat -print_immediately -quiet -columns %u -rows %u %s",
              cols, rows, path_safe);
+
+    /*
+     * History phase-2 / batched paint set g_icat_immediate so Kitty places
+     * the graphic under the just-printed [file] line. Elsewhere (live
+     * download_done, nested handlers) defer one tick to avoid CPython reentry.
+     */
+    if (g_icat_immediate)
+    {
+        weechat_command(buffer, cmd);
+        return;
+    }
 
     job = calloc(1, sizeof(*job));
     if (!job)
