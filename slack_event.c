@@ -1946,8 +1946,9 @@ slack_event_process_message(struct t_weeslack_workspace *workspace,
                 {
                     struct t_slack_buffer *tb =
                         slack_buffer_search_by_channel(thread->id);
+                    /* message: thread lines use notify_message / highlight */
                     if (tb)
-                        weechat_buffer_set(tb->buffer, "notify", "highlight");
+                        weechat_buffer_set(tb->buffer, "notify", "message");
                 }
                 slack_event_fetch_replies(workspace, thread);
             }
@@ -2842,7 +2843,7 @@ slack_event_handle(struct t_weeslack_workspace *workspace,
                         thread->is_subscribed = sub ? 1 : 0;
                         if (thread->buffer)
                             weechat_buffer_set(thread->buffer, "notify",
-                                               sub ? "highlight" : "none");
+                                               sub ? "message" : "none");
                     }
                     if (last_read && last_read[0])
                     {
@@ -9279,13 +9280,13 @@ slack_event_set_subscribe(struct t_weeslack_workspace *workspace,
                            subscribe ? "1" : "0");
         if (channel->type == SLACK_CHANNEL_TYPE_THREAD)
             weechat_buffer_set(channel->buffer, "notify",
-                               subscribe ? "highlight" : "none");
+                               subscribe ? "message" : "none");
     }
 
     sbuf = slack_buffer_search_by_channel(channel->id);
     if (sbuf && sbuf->buffer && channel->type == SLACK_CHANNEL_TYPE_THREAD)
         weechat_buffer_set(sbuf->buffer, "notify",
-                           subscribe ? "highlight" : "none");
+                           subscribe ? "message" : "none");
 }
 
 /* ============================================================

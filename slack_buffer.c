@@ -816,14 +816,19 @@ slack_buffer_new(struct t_weeslack_workspace *workspace,
     else
     {
         /*
-         * DM / MPDM: private (all messages). Channels: highlight only —
-         * line tags use notify_highlight solely on @mention.
+         * Match wee-slack / IRC:
+         *   DM / MPDM → private (every line notify_private / highlight)
+         *   channels  → message (live lines use notify_message; mentions use
+         *               notify_highlight for higher hotlist priority)
+         *
+         * Buffer notify=highlight would drop notify_message lines from the
+         * hotlist entirely — users never saw channel activity notifications.
          */
         if (channel->type == SLACK_CHANNEL_TYPE_DM ||
             channel->type == SLACK_CHANNEL_TYPE_MPDM)
             weechat_buffer_set(sbuf->buffer, "notify", "private");
         else
-            weechat_buffer_set(sbuf->buffer, "notify", "highlight");
+            weechat_buffer_set(sbuf->buffer, "notify", "message");
     }
 
     /* Buflist badges from Slack unread_count_display (conversations.list). */
@@ -1243,7 +1248,7 @@ slack_buffer_set_muted(struct t_slack_buffer *sbuf, int muted)
               sbuf->channel->type == SLACK_CHANNEL_TYPE_MPDM))
         weechat_buffer_set(sbuf->buffer, "notify", "private");
     else
-        weechat_buffer_set(sbuf->buffer, "notify", "highlight");
+        weechat_buffer_set(sbuf->buffer, "notify", "message");
 
     weechat_buffer_set(sbuf->buffer, "localvar_set_slack_muted",
                        muted ? "1" : "0");
