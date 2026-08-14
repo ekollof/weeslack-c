@@ -2385,15 +2385,22 @@ slack_event_handle(struct t_weeslack_workspace *workspace,
         /* Subscribe to presence so Here/Away nicklist can update (wee-slack). */
         slack_event_presence_subscribe(workspace);
         /*
-         * After reconnect, fill the focused channel (if any) with messages
-         * missed while RTM was down — last history_catchup_max_days only.
-         * Other buffers catch up on focus. Do not stampede all channels.
+         * After reconnect: first load if this buffer was never seeded
+         * (DMs were going through catch-up-only + 3-day floor → empty).
+         * Already-loaded buffers catch up (day-capped on channels).
+         * Other buffers wait for focus. Do not stampede all channels.
          */
         cur = weechat_current_buffer();
         sbuf = cur ? slack_buffer_search(cur) : NULL;
-        if (sbuf && sbuf->workspace == workspace && sbuf->channel &&
-            sbuf->channel->history_state != 2)
-            slack_event_fetch_history_catchup(workspace, sbuf->channel, 1);
+        if (sbuf && sbuf->workspace == workspace && sbuf->channel)
+        {
+            struct t_slack_channel *ch = sbuf->channel;
+
+            if (ch->history_state == 0 || ch->history_state == 1)
+                slack_event_fetch_history(workspace, ch);
+            else if (ch->history_state == 3)
+                slack_event_fetch_history_catchup(workspace, ch, 1);
+        }
         return;
     }
 
@@ -4570,6 +4577,19 @@ slack_event_history_oldest_floor(char *out, size_t out_size)
  * Catch-up oldest = max(cache tip, now - N days). If tip is missing or older
  * than the floor, use the floor so hello never crawls weeks of backlog.
  */
+/* Channels: day-cap. DMs/MPDMs: last N messages regardless of age
+ * (sparse chats would otherwise paint empty after a 3-day filter). */
+static int
+slack_event_history_use_day_cap(struct t_slack_channel *channel)
+{
+    if (!channel)
+        return 1;
+    if (channel->type == SLACK_CHANNEL_TYPE_DM ||
+        channel->type == SLACK_CHANNEL_TYPE_MPDM)
+        return 0;
+    return 1;
+}
+
 static const char *
 slack_event_history_clamp_oldest(const char *oldest,
                                  char *floor_buf, size_t floor_size)
@@ -5062,7 +5082,9 @@ slack_event_history_flush(struct t_weeslack_workspace *workspace,
         qsort(ctx->msgs, (size_t)ctx->msg_count, sizeof(ctx->msgs[0]),
               slack_event_history_msg_ts_cmp);
 
-    if (!ctx->dig_older && !ctx->is_replies && ctx->msgs && ctx->msg_count > 0)
+    if (!ctx->dig_older && !ctx->is_replies && ctx->msgs &&
+        ctx->msg_count > 0 &&
+        slack_event_history_use_day_cap(channel))
         ctx->msg_count = slack_event_history_drop_before_floor(ctx->msgs,
                                                                ctx->msg_count);
 
@@ -5433,6 +5455,7 @@ slack_event_history_cb(struct t_weeslack_workspace *workspace,
         int past_floor = 0;
 
         if (ctx->catchup_only && messages_obj &&
+            slack_event_history_use_day_cap(ctx->channel) &&
             slack_event_history_oldest_floor(floor_buf, sizeof(floor_buf)))
         {
             int mcount = json_object_array_length(messages_obj);
@@ -5911,9 +5934,10 @@ slack_event_history_start(struct t_weeslack_workspace *workspace,
 
         cached_n = slack_cache_load_channel(workspace, channel->id, lim,
                                             &cached, &max_ts, &min_ts);
-        /* Focus/open: do not replay cache older than the catch-up window
-         * (quiet channels can have 200 rows back to June). */
-        if (!dig_older && cached_n > 0 && cached)
+        /* Focus/open on channels: do not replay cache older than the
+         * catch-up window. DMs keep the last N messages (sparse). */
+        if (!dig_older && slack_event_history_use_day_cap(channel) &&
+            cached_n > 0 && cached)
         {
             cached_n = slack_event_history_drop_before_floor(cached, cached_n);
             if (cached_n <= 0)
@@ -5963,10 +5987,12 @@ slack_event_history_start(struct t_weeslack_workspace *workspace,
             }
             else if (max_ts && max_ts[0])
             {
-                /* One (or look.history_max_pages) page of messages newer than
-                 * the cache tip, not older than history_catchup_max_days. */
-                req_oldest = slack_event_history_clamp_oldest(
-                    max_ts, oldest_floor, sizeof(oldest_floor));
+                /* One page of messages newer than the cache tip.
+                 * Channels: also not older than history_catchup_max_days. */
+                req_oldest = slack_event_history_use_day_cap(channel)
+                    ? slack_event_history_clamp_oldest(
+                        max_ts, oldest_floor, sizeof(oldest_floor))
+                    : max_ts;
                 ctx->max_pages = slack_event_history_max_pages();
                 if (ctx->max_pages < 1)
                     ctx->max_pages = 1;
@@ -6030,9 +6056,10 @@ slack_event_history_start(struct t_weeslack_workspace *workspace,
         }
     }
 
-    /* First API load (no usable cache seed): last N days only, not “200
-     * newest” which on a quiet channel can be months old. */
-    if (!dig_older && !req_latest)
+    /* First API load on channels: last N days only. DMs: unbounded recent
+     * page so a quiet private chat is not empty. */
+    if (!dig_older && !req_latest &&
+        slack_event_history_use_day_cap(channel))
         req_oldest = slack_event_history_clamp_oldest(
             req_oldest, oldest_floor, sizeof(oldest_floor));
 
@@ -6221,6 +6248,7 @@ slack_event_fetch_history_catchup(struct t_weeslack_workspace *workspace,
     else if (channel->last_message_ts && channel->last_message_ts[0])
         oldest = channel->last_message_ts;
 
+    if (slack_event_history_use_day_cap(channel))
     {
         char floor_buf[64];
 
