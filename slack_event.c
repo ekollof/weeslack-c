@@ -5740,15 +5740,27 @@ slack_event_history_start(struct t_weeslack_workspace *workspace,
     }
 
     /*
-     * LMDB seed: paint cached messages in small batches (never dump hundreds
-     * of lines in one call — that reenters buflist/trigger and SEGV'd), then
-     * fire conversations.history for dig-older / catch-up.
+     * LMDB seed: paint a recent window (never dump the whole cache on
+     * focus — that looks like “loading all history” and recent lines land
+     * last). /loadhistory (dig_older) may load history_cache_max.
+     * Then conversations.history for catch-up (newer than tip) or dig-older.
      */
     if (!is_replies && channel->buffer && slack_cache_ready(workspace))
     {
-        int lim = weechat_config_integer(weeslack_config.history_cache_max);
-        if (lim < 50)
+        int lim;
+
+        if (dig_older)
+        {
+            lim = weechat_config_integer(weeslack_config.history_cache_max);
+            if (lim < 50)
+                lim = weechat_config_integer(
+                    weeslack_config.history_fetch_count);
+        }
+        else
+        {
+            /* Focus: newest history_fetch_count only (cache walk is newest-first). */
             lim = weechat_config_integer(weeslack_config.history_fetch_count);
+        }
         if (lim < 1)
             lim = SLACK_HISTORY_PAGE_SIZE;
 
@@ -5767,10 +5779,12 @@ slack_event_history_start(struct t_weeslack_workspace *workspace,
             }
             else if (max_ts && max_ts[0])
             {
+                /* One (or look.history_max_pages) page of messages newer than
+                 * the cache tip — not a multi-page crawl of the channel. */
                 req_oldest = max_ts;
                 ctx->max_pages = slack_event_history_max_pages();
-                if (ctx->max_pages < 3)
-                    ctx->max_pages = 3;
+                if (ctx->max_pages < 1)
+                    ctx->max_pages = 1;
                 if (ctx->max_pages > SLACK_HISTORY_MAX_PAGES_SOFT)
                     ctx->max_pages = SLACK_HISTORY_MAX_PAGES_SOFT;
                 ctx->dig_older = 0;
@@ -5970,7 +5984,7 @@ slack_event_fetch_history_catchup(struct t_weeslack_workspace *workspace,
                                    struct t_slack_channel *channel,
                                    int force)
 {
-    enum { CATCHUP_THROTTLE_SEC = 20, CATCHUP_MIN_PAGES = 3 };
+    enum { CATCHUP_THROTTLE_SEC = 20, CATCHUP_MIN_PAGES = 1 };
     struct t_slack_history_ctx *ctx;
     struct json_object **tip_msgs = NULL;
     char *max_ts = NULL;
@@ -6036,13 +6050,15 @@ slack_event_fetch_history_catchup(struct t_weeslack_workspace *workspace,
     ctx->catchup_only = 1;
     ctx->seeded_from_cache = 1;
     ctx->dig_older = 0;
-    /* Batched prep + immediate /icat so catch-up keeps placement in order. */
+    /* Batched prep + immediate /icat so catch-up keeps placement in order.
+     * Catch-up is only messages newer than the tip — never a 10-page
+     * /loadhistory crawl. force (RTM hello) may take a few extra pages. */
     ctx->allow_downloads = 1;
     pages = slack_event_history_max_pages();
     if (pages < CATCHUP_MIN_PAGES)
         pages = CATCHUP_MIN_PAGES;
-    if (force && pages < SLACK_HISTORY_FORCE_MIN_PAGES)
-        pages = SLACK_HISTORY_FORCE_MIN_PAGES;
+    if (force && pages < 3)
+        pages = 3;
     if (pages > SLACK_HISTORY_MAX_PAGES_SOFT)
         pages = SLACK_HISTORY_MAX_PAGES_SOFT;
     ctx->max_pages = pages;
