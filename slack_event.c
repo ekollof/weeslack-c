@@ -2386,13 +2386,13 @@ slack_event_handle(struct t_weeslack_workspace *workspace,
         slack_event_presence_subscribe(workspace);
         /*
          * After reconnect, fill the focused channel (if any) with messages
-         * missed while RTM was down. Other buffers catch up on focus.
-         * Avoid stampeding all open channels through conversations.history.
+         * missed while RTM was down — last history_catchup_max_days only.
+         * Other buffers catch up on focus. Do not stampede all channels.
          */
         cur = weechat_current_buffer();
         sbuf = cur ? slack_buffer_search(cur) : NULL;
         if (sbuf && sbuf->workspace == workspace && sbuf->channel &&
-            sbuf->channel->history_state == 3)
+            sbuf->channel->history_state != 2)
             slack_event_fetch_history_catchup(workspace, sbuf->channel, 1);
         return;
     }
@@ -4523,6 +4523,66 @@ slack_event_history_max_pages(void)
     return n;
 }
 
+/* 0 = no time cap. Default 3 days. */
+static int
+slack_event_history_catchup_max_days(void)
+{
+    int n;
+
+    if (!weeslack_config.history_catchup_max_days)
+        return 3;
+    n = weechat_config_integer(weeslack_config.history_catchup_max_days);
+    if (n < 0)
+        return 3;
+    if (n > 30)
+        return 30;
+    return n;
+}
+
+/* Slack ts for now minus catch-up day cap. Returns 1 if out is filled. */
+static int
+slack_event_history_oldest_floor(char *out, size_t out_size)
+{
+    int days;
+    time_t t;
+    SlackTS ts;
+    char *s;
+
+    if (!out || out_size < 8)
+        return 0;
+    out[0] = '\0';
+    days = slack_event_history_catchup_max_days();
+    if (days <= 0)
+        return 0;
+    t = time(NULL) - (time_t)days * 86400;
+    if (t < 1)
+        t = 1;
+    ts = slack_ts_from_time(t);
+    s = slack_ts_to_string(ts);
+    if (!s)
+        return 0;
+    snprintf(out, out_size, "%s", s);
+    free(s);
+    return out[0] ? 1 : 0;
+}
+
+/*
+ * Catch-up oldest = max(cache tip, now - N days). If tip is missing or older
+ * than the floor, use the floor so hello never crawls weeks of backlog.
+ */
+static const char *
+slack_event_history_clamp_oldest(const char *oldest,
+                                 char *floor_buf, size_t floor_size)
+{
+    if (!slack_event_history_oldest_floor(floor_buf, floor_size))
+        return oldest;
+    if (!oldest || !oldest[0])
+        return floor_buf;
+    if (slack_ts_cmp(slack_ts_new(oldest), slack_ts_new(floor_buf)) < 0)
+        return floor_buf;
+    return oldest;
+}
+
 struct t_slack_history_ctx
 {
     struct t_slack_channel *channel;
@@ -5314,8 +5374,39 @@ slack_event_history_cb(struct t_weeslack_workspace *workspace,
 
     {
         char latest_buf[64];
+        char floor_buf[64];
         const char *page_cursor = next_cursor;
         const char *page_latest = NULL;
+        int past_floor = 0;
+
+        if (ctx->catchup_only && messages_obj &&
+            slack_event_history_oldest_floor(floor_buf, sizeof(floor_buf)))
+        {
+            int mcount = json_object_array_length(messages_obj);
+
+            if (mcount > 0)
+            {
+                struct json_object *om =
+                    json_object_array_get_idx(messages_obj, mcount - 1);
+                struct json_object *ots;
+
+                if (om && json_object_object_get_ex(om, "ts", &ots))
+                {
+                    const char *os = json_object_get_string(ots);
+
+                    if (os && os[0] &&
+                        slack_ts_cmp(slack_ts_new(os),
+                                     slack_ts_new(floor_buf)) < 0)
+                        past_floor = 1;
+                }
+            }
+        }
+        if (past_floor)
+        {
+            json_object_put(json);
+            slack_event_history_flush(workspace, ctx);
+            return;
+        }
 
         latest_buf[0] = '\0';
         /* Prefer cursor; fall back to oldest message ts as latest= for older
@@ -5688,6 +5779,7 @@ slack_event_history_start(struct t_weeslack_workspace *workspace,
     int i;
     const char *req_latest = NULL;
     const char *req_oldest = NULL;
+    char oldest_floor[64];
 
     if (!workspace || !channel || !channel->id)
         return;
@@ -5780,8 +5872,9 @@ slack_event_history_start(struct t_weeslack_workspace *workspace,
             else if (max_ts && max_ts[0])
             {
                 /* One (or look.history_max_pages) page of messages newer than
-                 * the cache tip — not a multi-page crawl of the channel. */
-                req_oldest = max_ts;
+                 * the cache tip, not older than history_catchup_max_days. */
+                req_oldest = slack_event_history_clamp_oldest(
+                    max_ts, oldest_floor, sizeof(oldest_floor));
                 ctx->max_pages = slack_event_history_max_pages();
                 if (ctx->max_pages < 1)
                     ctx->max_pages = 1;
@@ -5990,6 +6083,7 @@ slack_event_fetch_history_catchup(struct t_weeslack_workspace *workspace,
     char *max_ts = NULL;
     char *min_ts = NULL;
     const char *oldest = NULL;
+    char oldest_hold[64];
     int pages;
 
     if (!workspace || !channel || !channel->id)
@@ -6028,10 +6122,23 @@ slack_event_fetch_history_catchup(struct t_weeslack_workspace *workspace,
         oldest = max_ts;
     else if (channel->last_message_ts && channel->last_message_ts[0])
         oldest = channel->last_message_ts;
-    else
+
+    {
+        char floor_buf[64];
+
+        oldest = slack_event_history_clamp_oldest(oldest, floor_buf,
+                                                   sizeof(floor_buf));
+        if (oldest == floor_buf)
+        {
+            snprintf(oldest_hold, sizeof(oldest_hold), "%s", floor_buf);
+            oldest = oldest_hold;
+        }
+    }
+
+    if (!oldest || !oldest[0])
     {
         free(max_ts);
-        /* No tip known — fall back to a normal first load. */
+        /* No tip and no day-cap — fall back to a normal first load. */
         if (channel->history_state == 3)
             channel->history_state = 0;
         slack_event_fetch_history(workspace, channel);

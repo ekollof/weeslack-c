@@ -105,6 +105,8 @@ struct t_weeslack_config
     struct t_config_option *background_load_all_history;
     struct t_config_option *background_history_max;
     struct t_config_option *history_max_pages;
+    /* 0 = no time cap; default 3. Reconnect/hello catch-up oldest bound. */
+    struct t_config_option *history_catchup_max_days;
     struct t_config_option *history_cache;
     struct t_config_option *history_cache_max;
     struct t_config_option *members_max_pages;

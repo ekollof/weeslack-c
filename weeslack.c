@@ -3607,6 +3607,17 @@ weeslack_config_init(void)
         NULL, NULL, NULL,
         NULL, NULL, NULL);
 
+    weeslack_config.history_catchup_max_days = weechat_config_new_option(
+        weeslack_config.file, weeslack_config.section_look,
+        "history_catchup_max_days", "integer",
+        "On RTM hello / reconnect / focus catch-up, do not request messages "
+        "older than this many days (0 = no time cap). Default 3. Does not "
+        "limit /cslack loadhistory",
+        NULL, 0, 30, "3", NULL, 0,
+        NULL, NULL, NULL,
+        NULL, NULL, NULL,
+        NULL, NULL, NULL);
+
     weeslack_config.history_cache = weechat_config_new_option(
         weeslack_config.file, weeslack_config.section_look,
         "history_cache", "boolean",
