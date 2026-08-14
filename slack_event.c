@@ -4583,6 +4583,55 @@ slack_event_history_clamp_oldest(const char *oldest,
     return oldest;
 }
 
+static const char *
+slack_event_history_msg_ts_str(struct json_object *msg)
+{
+    struct json_object *ots;
+
+    if (!msg || !json_object_object_get_ex(msg, "ts", &ots))
+        return NULL;
+    return json_object_get_string(ots);
+}
+
+/*
+ * Drop messages older than look.history_catchup_max_days.
+ * msgs is oldest-first. Returns new count (prefix may shrink).
+ */
+static int
+slack_event_history_drop_before_floor(struct json_object **msgs, int count)
+{
+    char floor[64];
+    SlackTS floor_ts;
+    int i, keep;
+
+    if (!msgs || count <= 0)
+        return count;
+    if (!slack_event_history_oldest_floor(floor, sizeof(floor)))
+        return count;
+    floor_ts = slack_ts_new(floor);
+
+    keep = 0;
+    for (i = 0; i < count; i++)
+    {
+        const char *ts = slack_event_history_msg_ts_str(msgs[i]);
+
+        if (ts && ts[0] && slack_ts_cmp(slack_ts_new(ts), floor_ts) < 0)
+        {
+            if (msgs[i])
+                json_object_put(msgs[i]);
+            msgs[i] = NULL;
+            continue;
+        }
+        if (keep != i)
+        {
+            msgs[keep] = msgs[i];
+            msgs[i] = NULL;
+        }
+        keep++;
+    }
+    return keep;
+}
+
 struct t_slack_history_ctx
 {
     struct t_slack_channel *channel;
@@ -5012,6 +5061,10 @@ slack_event_history_flush(struct t_weeslack_workspace *workspace,
     if (ctx->msg_count > 1)
         qsort(ctx->msgs, (size_t)ctx->msg_count, sizeof(ctx->msgs[0]),
               slack_event_history_msg_ts_cmp);
+
+    if (!ctx->dig_older && !ctx->is_replies && ctx->msgs && ctx->msg_count > 0)
+        ctx->msg_count = slack_event_history_drop_before_floor(ctx->msgs,
+                                                               ctx->msg_count);
 
     /*
      * Dig-older after a cache seed: new rows are already in LMDB. Do not
@@ -5858,9 +5911,48 @@ slack_event_history_start(struct t_weeslack_workspace *workspace,
 
         cached_n = slack_cache_load_channel(workspace, channel->id, lim,
                                             &cached, &max_ts, &min_ts);
+        /* Focus/open: do not replay cache older than the catch-up window
+         * (quiet channels can have 200 rows back to June). */
+        if (!dig_older && cached_n > 0 && cached)
+        {
+            cached_n = slack_event_history_drop_before_floor(cached, cached_n);
+            if (cached_n <= 0)
+            {
+                free(cached);
+                cached = NULL;
+                cached_n = 0;
+                free(min_ts);
+                min_ts = NULL;
+                /* Keep max_ts only if it is still inside the window; else
+                 * API catch-up uses the day floor. */
+                if (max_ts && max_ts[0] &&
+                    slack_event_history_oldest_floor(oldest_floor,
+                                                      sizeof(oldest_floor)) &&
+                    slack_ts_cmp(slack_ts_new(max_ts),
+                                 slack_ts_new(oldest_floor)) < 0)
+                {
+                    free(max_ts);
+                    max_ts = NULL;
+                }
+            }
+            else
+            {
+                const char *mts = slack_event_history_msg_ts_str(cached[0]);
+
+                free(min_ts);
+                min_ts = (mts && mts[0]) ? strdup(mts) : NULL;
+            }
+        }
         if (cached_n > 0 && cached)
         {
             struct t_slack_hist_paint *paint;
+
+            /* Drop leftover lines from a prior unbounded seed this session. */
+            if (!dig_older && channel->buffer)
+            {
+                weechat_buffer_clear(channel->buffer);
+                slack_event_channel_free_messages(channel);
+            }
 
             ctx->seeded_from_cache = 1;
 
@@ -5937,6 +6029,12 @@ slack_event_history_start(struct t_weeslack_workspace *workspace,
             cached = NULL;
         }
     }
+
+    /* First API load (no usable cache seed): last N days only, not “200
+     * newest” which on a quiet channel can be months old. */
+    if (!dig_older && !req_latest)
+        req_oldest = slack_event_history_clamp_oldest(
+            req_oldest, oldest_floor, sizeof(oldest_floor));
 
     if (!slack_event_history_request(workspace, ctx, NULL, req_latest,
                                       req_oldest))
