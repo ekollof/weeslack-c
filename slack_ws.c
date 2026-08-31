@@ -306,9 +306,19 @@ slack_ws_consume_frames(struct t_slack_ws *ws)
             }
         }
 
+        /*
+         * slack_event_handle can reconnect us synchronously (goodbye,
+         * fatal RTM error), which frees recv_buffer via disconnect.
+         * Never touch the buffer again in that case.
+         */
+        if (!ws->recv_buffer || !ws->connected)
+            return;
+
         /* shift remaining bytes */
         {
             size_t frame_total = payload_offset + payload_len;
+            if (ws->recv_buffer_len < frame_total)
+                return;
             size_t remain = ws->recv_buffer_len - frame_total;
             if (remain > 0)
                 memmove(ws->recv_buffer, ws->recv_buffer + frame_total, remain);
