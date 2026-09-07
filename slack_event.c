@@ -2242,7 +2242,7 @@ slack_event_process_message(struct t_weeslack_workspace *workspace,
                 weechat_printf_date_tags(
                     display_channel->buffer,
                     ts.sec,
-                    NULL,
+                    tags,
                     "%s\t%s",
                     "",
                     files);
@@ -2292,7 +2292,7 @@ slack_event_process_message(struct t_weeslack_workspace *workspace,
             weechat_printf_date_tags(
                 display_channel->buffer,
                 ts.sec,
-                NULL,
+                tags,
                 "%s\t%s",
                 "",
                 attachments);
