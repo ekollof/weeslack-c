@@ -20,6 +20,10 @@ extern int slack_ts_eq(SlackTS a, SlackTS b);
 extern int slack_ts_is_empty(SlackTS ts);
 extern char *slack_ts_to_string(SlackTS ts);
 extern SlackTS slack_ts_zero(void);
+/* NULL-safe: strdup json string value, or NULL if missing/non-string/empty-ok. */
+extern char *slack_json_strdup(struct json_object *obj);
+/* NULL-safe: string value or fallback (never NULL). */
+extern const char *slack_json_str(struct json_object *obj, const char *fallback);
 /*
  * Normalize a Slack ts for API params (oldest/latest). Slack expects
  * seconds + exactly 6 fractional digits. Cache keys / last_message_ts can
@@ -255,6 +259,8 @@ extern void slack_channel_set_workspace(struct t_slack_channel *channel,
 /* Free all channel models owned by workspace (after buffers closed). */
 extern void slack_channel_free_workspace(struct t_weeslack_workspace *workspace);
 extern struct t_slack_channel *slack_channel_search(const char *id);
+extern struct t_slack_channel *slack_channel_search_ws(
+    struct t_weeslack_workspace *workspace, const char *id);
 extern struct t_slack_channel *slack_channel_list_global(void);
 extern void slack_channel_free(struct t_slack_channel *channel);
 extern void slack_channel_update(struct t_slack_channel *channel,

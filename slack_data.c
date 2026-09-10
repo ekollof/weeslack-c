@@ -8,6 +8,47 @@
 #include "weeslack.h"
 #include "slack_data.h"
 
+/* Set *dst from JSON string obj: NULL/non-string clears; OOM keeps old. */
+static void
+slack_set_str(char **dst, struct json_object *obj)
+{
+    char *tmp;
+    if (!dst)
+        return;
+    if (!obj || !json_object_is_type(obj, json_type_string))
+    {
+        free(*dst);
+        *dst = NULL;
+        return;
+    }
+    tmp = slack_json_strdup(obj);
+    if (tmp)
+    {
+        free(*dst);
+        *dst = tmp;
+    }
+    /* OOM: keep old value rather than clearing. */
+}
+
+/* Set *dst only if obj is a non-empty string (for required names). */
+static void
+slack_set_str_nonempty(char **dst, struct json_object *obj)
+{
+    const char *s;
+    char *tmp;
+    if (!dst || !obj || !json_object_is_type(obj, json_type_string))
+        return;
+    s = json_object_get_string(obj);
+    if (!s || !s[0])
+        return;
+    tmp = strdup(s);
+    if (tmp)
+    {
+        free(*dst);
+        *dst = tmp;
+    }
+}
+
 /* ============================================================
  * SlackTS
  * ============================================================ */
@@ -17,6 +58,30 @@ slack_ts_zero(void)
 {
     SlackTS ts = { 0, 0 };
     return ts;
+}
+
+char *
+slack_json_strdup(struct json_object *obj)
+{
+    const char *s;
+    if (!obj || !json_object_is_type(obj, json_type_string))
+        return NULL;
+    s = json_object_get_string(obj);
+    if (!s)
+        return NULL;
+    return strdup(s);
+}
+
+const char *
+slack_json_str(struct json_object *obj, const char *fallback)
+{
+    const char *s;
+    if (!fallback)
+        fallback = "";
+    if (!obj || !json_object_is_type(obj, json_type_string))
+        return fallback;
+    s = json_object_get_string(obj);
+    return s ? s : fallback;
 }
 
 SlackTS
@@ -137,12 +202,12 @@ slack_user_search_ws(struct t_weeslack_workspace *workspace, const char *id)
 {
     struct t_slack_user *user, *fallback = NULL;
 
-    if (!id)
+    if (!id || !id[0])
         return NULL;
 
     for (user = slack_user_list; user; user = user->next)
     {
-        if (strcmp(user->id, id) != 0)
+        if (!user->id || strcmp(user->id, id) != 0)
             continue;
         if (workspace && user->workspace == workspace)
             return user;
@@ -154,7 +219,7 @@ slack_user_search_ws(struct t_weeslack_workspace *workspace, const char *id)
     {
         for (user = slack_user_list; user; user = user->next)
         {
-            if (strcmp(user->id, id) == 0 &&
+            if (user->id && strcmp(user->id, id) == 0 &&
                 (user->workspace == NULL || user->workspace == workspace))
                 return user;
         }
@@ -187,6 +252,14 @@ slack_user_new(const char *id, const char *name,
     user->id = strdup(id);
     user->name = strdup(name);
     user->presence = strdup("unknown");
+    if (!user->id || !user->name || !user->presence)
+    {
+        free(user->id);
+        free(user->name);
+        free(user->presence);
+        free(user);
+        return NULL;
+    }
     user->workspace = workspace;
 
     user->next = slack_user_list;
@@ -341,31 +414,23 @@ slack_user_update(struct t_slack_user *user, struct json_object *json)
     /* users.list top-level "name" is the @handle (e.g. johndoe) */
     if (json_object_object_get_ex(json, "name", &obj))
     {
-        const char *n = json_object_get_string(obj);
-        if (n && n[0])
-        {
-            free(user->name);
-            user->name = strdup(n);
-        }
+        slack_set_str_nonempty(&user->name, obj);
     }
 
     if (json_object_object_get_ex(json, "real_name", &obj))
     {
-        free(user->real_name);
-        user->real_name = strdup(json_object_get_string(obj));
+        slack_set_str(&user->real_name, obj);
     }
 
     /* rarely top-level; usually under profile (handled below) */
     if (json_object_object_get_ex(json, "display_name", &obj))
     {
-        free(user->display_name);
-        user->display_name = strdup(json_object_get_string(obj));
+        slack_set_str(&user->display_name, obj);
     }
 
     if (json_object_object_get_ex(json, "color", &obj))
     {
-        free(user->color);
-        user->color = strdup(json_object_get_string(obj));
+        slack_set_str(&user->color, obj);
     }
 
     if (json_object_object_get_ex(json, "deleted", &obj))
@@ -379,8 +444,16 @@ slack_user_update(struct t_slack_user *user, struct json_object *json)
 
     if (json_object_object_get_ex(json, "presence", &obj))
     {
+        const char *p = slack_json_str(obj, NULL);
         free(user->presence);
-        user->presence = strdup(json_object_get_string(obj));
+        user->presence = NULL;
+        /* Whitelist known values; store unknown as-is but never NULL. */
+        if (p && (strcmp(p, "active") == 0 || strcmp(p, "away") == 0))
+            user->presence = strdup(p);
+        else if (p && p[0])
+            user->presence = strdup(p);
+        if (!user->presence)
+            user->presence = strdup("away");
     }
 
     if (json_object_object_get_ex(json, "profile", &obj))
@@ -392,45 +465,36 @@ slack_user_update(struct t_slack_user *user, struct json_object *json)
         struct json_object *avatar;
         if (json_object_object_get_ex(obj, "image_72", &avatar))
         {
-            free(user->avatar_72);
-            user->avatar_72 = strdup(json_object_get_string(avatar));
+            slack_set_str(&user->avatar_72, avatar);
         }
 
         /* Slack puts display/real names under profile for users.list */
         struct json_object *disp;
         if (json_object_object_get_ex(obj, "display_name", &disp))
         {
-            const char *d = json_object_get_string(disp);
+            const char *d = slack_json_str(disp, NULL);
             if (d && d[0])
-            {
-                free(user->display_name);
-                user->display_name = strdup(d);
-            }
+                slack_set_str_nonempty(&user->display_name, disp);
         }
 
         struct json_object *real;
         if (json_object_object_get_ex(obj, "real_name", &real))
         {
-            const char *r = json_object_get_string(real);
+            const char *r = slack_json_str(real, NULL);
             if (r && r[0])
-            {
-                free(user->real_name);
-                user->real_name = strdup(r);
-            }
+                slack_set_str_nonempty(&user->real_name, real);
         }
 
         struct json_object *status_emoji;
         if (json_object_object_get_ex(obj, "status_emoji", &status_emoji))
         {
-            free(user->status_emoji);
-            user->status_emoji = strdup(json_object_get_string(status_emoji));
+            slack_set_str(&user->status_emoji, status_emoji);
         }
 
         struct json_object *status_text;
         if (json_object_object_get_ex(obj, "status_text", &status_text))
         {
-            free(user->status_text);
-            user->status_text = strdup(json_object_get_string(status_text));
+            slack_set_str(&user->status_text, status_text);
         }
     }
 }
@@ -446,12 +510,12 @@ slack_bot_search_ws(struct t_weeslack_workspace *workspace, const char *id)
 {
     struct t_slack_bot *bot, *fallback = NULL;
 
-    if (!id)
+    if (!id || !id[0])
         return NULL;
 
     for (bot = slack_bot_list; bot; bot = bot->next)
     {
-        if (strcmp(bot->id, id) != 0)
+        if (!bot->id || strcmp(bot->id, id) != 0)
             continue;
         if (workspace && bot->workspace == workspace)
             return bot;
@@ -462,7 +526,7 @@ slack_bot_search_ws(struct t_weeslack_workspace *workspace, const char *id)
     {
         for (bot = slack_bot_list; bot; bot = bot->next)
         {
-            if (strcmp(bot->id, id) == 0 &&
+            if (bot->id && strcmp(bot->id, id) == 0 &&
                 (bot->workspace == NULL || bot->workspace == workspace))
                 return bot;
         }
@@ -493,7 +557,14 @@ slack_bot_new(const char *id, const char *name,
         return NULL;
 
     bot->id = strdup(id);
-    bot->name = strdup(name);
+    bot->name = strdup(name ? name : id);
+    if (!bot->id || !bot->name)
+    {
+        free(bot->id);
+        free(bot->name);
+        free(bot);
+        return NULL;
+    }
     bot->workspace = workspace;
 
     bot->next = slack_bot_list;
@@ -541,8 +612,9 @@ slack_bot_update(struct t_slack_bot *bot, struct json_object *json)
 
     if (json_object_object_get_ex(json, "name", &obj))
     {
-        free(bot->name);
-        bot->name = strdup(json_object_get_string(obj));
+        slack_set_str(&bot->name, obj);
+        if (!bot->name)
+            bot->name = strdup(bot->id ? bot->id : "?");
     }
     if (json_object_object_get_ex(json, "deleted", &obj))
         bot->deleted = json_object_get_boolean(obj);
@@ -553,8 +625,7 @@ slack_bot_update(struct t_slack_bot *bot, struct json_object *json)
         struct json_object *img;
         if (json_object_object_get_ex(obj, "image_72", &img))
         {
-            free(bot->avatar_72);
-            bot->avatar_72 = strdup(json_object_get_string(img));
+            slack_set_str(&bot->avatar_72, img);
         }
     }
 
@@ -666,12 +737,12 @@ slack_subteam_search_ws(struct t_weeslack_workspace *workspace, const char *id)
 {
     struct t_slack_subteam *subteam, *fallback = NULL;
 
-    if (!id)
+    if (!id || !id[0])
         return NULL;
 
     for (subteam = slack_subteam_list; subteam; subteam = subteam->next)
     {
-        if (strcmp(subteam->id, id) != 0)
+        if (!subteam->id || strcmp(subteam->id, id) != 0)
             continue;
         if (workspace && subteam->workspace == workspace)
             return subteam;
@@ -682,7 +753,7 @@ slack_subteam_search_ws(struct t_weeslack_workspace *workspace, const char *id)
     {
         for (subteam = slack_subteam_list; subteam; subteam = subteam->next)
         {
-            if (strcmp(subteam->id, id) == 0 &&
+            if (subteam->id && strcmp(subteam->id, id) == 0 &&
                 (subteam->workspace == NULL ||
                  subteam->workspace == workspace))
                 return subteam;
@@ -715,6 +786,13 @@ slack_subteam_new(const char *id, const char *name,
 
     subteam->id = strdup(id);
     subteam->name = strdup(name);
+    if (!subteam->id || !subteam->name)
+    {
+        free(subteam->id);
+        free(subteam->name);
+        free(subteam);
+        return NULL;
+    }
     subteam->workspace = workspace;
 
     subteam->next = slack_subteam_list;
@@ -788,21 +866,42 @@ slack_subteam_update(struct t_slack_subteam *subteam, struct json_object *json)
 
     if (json_object_object_get_ex(json, "handle", &obj))
     {
-        free(subteam->handle);
-        subteam->handle = strdup(json_object_get_string(obj));
+        slack_set_str(&subteam->handle, obj);
+    }
+
+    if (json_object_object_get_ex(json, "name", &obj))
+    {
+        slack_set_str_nonempty(&subteam->name, obj);
+    }
+
+    if (json_object_object_get_ex(json, "description", &obj))
+    {
+        slack_set_str(&subteam->description, obj);
     }
 
     if (json_object_object_get_ex(json, "members", &obj))
     {
-        int count = json_object_array_length(obj);
-        char **members = calloc(count, sizeof(char *));
+        int count;
+        char **members;
+        int filled = 0;
+        if (!json_object_is_type(obj, json_type_array))
+            return;
+        count = json_object_array_length(obj);
+        if (count < 0)
+            count = 0;
+        if (count > 5000)
+            count = 5000;
+        members = calloc((size_t)count ? (size_t)count : 1, sizeof(char *));
         if (!members)
             return;
 
         for (int i = 0; i < count; i++)
         {
             struct json_object *member = json_object_array_get_idx(obj, i);
-            members[i] = strdup(json_object_get_string(member));
+            char *s = slack_json_strdup(member);
+            if (s)
+                members[filled++] = s;
+            /* skip NULL/non-string entries instead of inserting NULL */
         }
 
         for (int i = 0; i < subteam->members_count; i++)
@@ -810,7 +909,7 @@ slack_subteam_update(struct t_slack_subteam *subteam, struct json_object *json)
         free(subteam->members);
 
         subteam->members = members;
-        subteam->members_count = count;
+        subteam->members_count = filled;
     }
 }
 
@@ -858,7 +957,17 @@ slack_reaction_new(const char *name)
     SlackReaction *r = calloc(1, sizeof(SlackReaction));
     if (!r)
         return NULL;
+    if (!name || !name[0])
+    {
+        free(r);
+        return NULL;
+    }
     r->name = strdup(name);
+    if (!r->name)
+    {
+        free(r);
+        return NULL;
+    }
     return r;
 }
 
@@ -876,8 +985,25 @@ slack_message_new(SlackTS ts, const char *user_id, const char *text)
         return NULL;
 
     msg->ts = ts;
-    msg->user_id = user_id ? strdup(user_id) : NULL;
-    msg->text = text ? strdup(text) : NULL;
+    if (user_id && user_id[0])
+    {
+        msg->user_id = strdup(user_id);
+        if (!msg->user_id)
+        {
+            free(msg);
+            return NULL;
+        }
+    }
+    if (text)
+    {
+        msg->text = strdup(text);
+        if (!msg->text)
+        {
+            free(msg->user_id);
+            free(msg);
+            return NULL;
+        }
+    }
 
     return msg;
 }
@@ -1097,26 +1223,22 @@ slack_message_update(struct t_slack_message *msg, struct json_object *json)
 
     if (json_object_object_get_ex(json, "text", &obj))
     {
-        free(msg->text);
-        msg->text = strdup(json_object_get_string(obj));
+        slack_set_str(&msg->text, obj);
     }
 
     if (json_object_object_get_ex(json, "user", &obj))
     {
-        free(msg->user_id);
-        msg->user_id = strdup(json_object_get_string(obj));
+        slack_set_str(&msg->user_id, obj);
     }
 
     if (json_object_object_get_ex(json, "subtype", &obj))
     {
-        free(msg->subtype);
-        msg->subtype = strdup(json_object_get_string(obj));
+        slack_set_str(&msg->subtype, obj);
     }
 
     if (json_object_object_get_ex(json, "thread_ts", &obj))
     {
-        free(msg->thread_ts);
-        msg->thread_ts = strdup(json_object_get_string(obj));
+        slack_set_str(&msg->thread_ts, obj);
     }
 
     if (json_object_object_get_ex(json, "reply_count", &obj))
@@ -1137,38 +1259,68 @@ slack_message_update(struct t_slack_message *msg, struct json_object *json)
 
     if (json_object_object_get_ex(json, "reactions", &obj))
     {
-        int count = json_object_array_length(obj);
+        int count;
         SlackReaction *tail = NULL;
 
-        for (int i = 0; i < count; i++)
+        if (!json_object_is_type(obj, json_type_array))
         {
-            struct json_object *r_obj = json_object_array_get_idx(obj, i);
-            struct json_object *name_obj;
-            if (!json_object_object_get_ex(r_obj, "name", &name_obj))
-                continue;
+            /* leave reactions empty */
+        }
+        else
+        {
+            count = json_object_array_length(obj);
+            if (count < 0)
+                count = 0;
+            if (count > 500)
+                count = 500;
 
-            SlackReaction *r = slack_reaction_new(json_object_get_string(name_obj));
-            if (!r)
-                continue;
-
-            struct json_object *users_obj;
-            if (json_object_object_get_ex(r_obj, "users", &users_obj))
+            for (int i = 0; i < count; i++)
             {
-                r->users_count = json_object_array_length(users_obj);
-                r->users = calloc(r->users_count, sizeof(char *));
-                for (int j = 0; j < r->users_count; j++)
-                {
-                    struct json_object *u = json_object_array_get_idx(users_obj, j);
-                    r->users[j] = strdup(json_object_get_string(u));
-                }
-            }
+                struct json_object *r_obj = json_object_array_get_idx(obj, i);
+                struct json_object *name_obj;
+                if (!r_obj || !json_object_is_type(r_obj, json_type_object))
+                    continue;
+                if (!json_object_object_get_ex(r_obj, "name", &name_obj))
+                    continue;
 
-            r->next = NULL;
-            if (tail)
-                tail->next = r;
-            else
-                msg->reactions = r;
-            tail = r;
+                SlackReaction *r = slack_reaction_new(
+                    slack_json_str(name_obj, NULL));
+                if (!r)
+                    continue;
+
+                struct json_object *users_obj;
+                if (json_object_object_get_ex(r_obj, "users", &users_obj) &&
+                    json_object_is_type(users_obj, json_type_array))
+                {
+                    int uc = json_object_array_length(users_obj);
+                    if (uc < 0)
+                        uc = 0;
+                    if (uc > 1000)
+                        uc = 1000;
+                    r->users = calloc((size_t)uc ? (size_t)uc : 1,
+                                      sizeof(char *));
+                    if (!r->users)
+                    {
+                        slack_reaction_free(r);
+                        continue;
+                    }
+                    for (int j = 0; j < uc; j++)
+                    {
+                        struct json_object *u =
+                            json_object_array_get_idx(users_obj, j);
+                        char *s = slack_json_strdup(u);
+                        if (s)
+                            r->users[r->users_count++] = s;
+                    }
+                }
+
+                r->next = NULL;
+                if (tail)
+                    tail->next = r;
+                else
+                    msg->reactions = r;
+                tail = r;
+            }
         }
     }
 
@@ -1325,6 +1477,13 @@ slack_channel_new(const char *id, const char *name,
 
     channel->id = strdup(id);
     channel->name = strdup(name);
+    if (!channel->id || !channel->name)
+    {
+        free(channel->id);
+        free(channel->name);
+        free(channel);
+        return NULL;
+    }
     channel->type = type;
     channel->last_read = slack_ts_zero();
 
@@ -1343,7 +1502,7 @@ void
 slack_channel_set_workspace(struct t_slack_channel *channel,
                              struct t_weeslack_workspace *workspace)
 {
-    if (channel && workspace)
+    if (channel)
         channel->workspace = workspace;
 }
 
@@ -1378,17 +1537,39 @@ slack_channel_free_workspace(struct t_weeslack_workspace *workspace)
 struct t_slack_channel *
 slack_channel_search(const char *id)
 {
+    return slack_channel_search_ws(NULL, id);
+}
+
+struct t_slack_channel *
+slack_channel_search_ws(struct t_weeslack_workspace *workspace, const char *id)
+{
     struct t_slack_channel *channel;
+    struct t_slack_channel *fallback = NULL;
 
     if (!id)
         return NULL;
 
     for (channel = slack_channel_list; channel; channel = channel->next)
     {
-        if (strcmp(channel->id, id) == 0)
+        if (!channel->id || strcmp(channel->id, id) != 0)
+            continue;
+        if (workspace && channel->workspace == workspace)
             return channel;
+        if (!fallback)
+            fallback = channel;
     }
-    return NULL;
+    if (workspace)
+    {
+        /* Prefer workspace-owned or unowned over foreign team. */
+        for (channel = slack_channel_list; channel; channel = channel->next)
+        {
+            if (channel->id && strcmp(channel->id, id) == 0 &&
+                (channel->workspace == NULL || channel->workspace == workspace))
+                return channel;
+        }
+        return NULL;
+    }
+    return fallback;
 }
 
 struct t_slack_channel *
@@ -1442,36 +1623,32 @@ slack_channel_update(struct t_slack_channel *channel, struct json_object *json)
 
     if (json_object_object_get_ex(json, "name", &obj))
     {
-        const char *n = json_object_get_string(obj);
-        /* IMs have no name field; do not wipe a resolved display name */
-        if (n && n[0])
-        {
-            free(channel->name);
-            channel->name = strdup(n);
-        }
+        slack_set_str_nonempty(&channel->name, obj);
     }
 
     /* peer for 1:1 DMs */
     if (json_object_object_get_ex(json, "user", &obj))
     {
-        const char *uid = json_object_get_string(obj);
+        const char *uid = slack_json_str(obj, NULL);
         if (uid && uid[0])
+            slack_set_str_nonempty(&channel->user_id, obj);
+        else
         {
             free(channel->user_id);
-            channel->user_id = strdup(uid);
+            channel->user_id = NULL;
         }
     }
 
     if (json_object_object_get_ex(json, "topic", &obj) && obj)
     {
         const char *t = NULL;
+        struct json_object *value = NULL;
         if (json_object_is_type(obj, json_type_string))
-            t = json_object_get_string(obj);
+            t = slack_json_str(obj, NULL);
         else if (json_object_is_type(obj, json_type_object))
         {
-            struct json_object *value;
             if (json_object_object_get_ex(obj, "value", &value))
-                t = json_object_get_string(value);
+                t = slack_json_str(value, NULL);
         }
         free(channel->topic);
         channel->topic = (t && t[0]) ? strdup(t) : NULL;
@@ -1480,13 +1657,13 @@ slack_channel_update(struct t_slack_channel *channel, struct json_object *json)
     if (json_object_object_get_ex(json, "purpose", &obj) && obj)
     {
         const char *p = NULL;
+        struct json_object *value = NULL;
         if (json_object_is_type(obj, json_type_string))
-            p = json_object_get_string(obj);
+            p = slack_json_str(obj, NULL);
         else if (json_object_is_type(obj, json_type_object))
         {
-            struct json_object *value;
             if (json_object_object_get_ex(obj, "value", &value))
-                p = json_object_get_string(value);
+                p = slack_json_str(value, NULL);
         }
         free(channel->purpose);
         channel->purpose = (p && p[0]) ? strdup(p) : NULL;
@@ -1514,7 +1691,7 @@ slack_channel_update(struct t_slack_channel *channel, struct json_object *json)
         channel->is_member = json_object_get_boolean(obj);
 
     if (json_object_object_get_ex(json, "last_read", &obj))
-        channel->last_read = slack_ts_new(json_object_get_string(obj));
+        channel->last_read = slack_ts_new(slack_json_str(obj, ""));
 
     /* Keep WeeChat title bar in sync when model already has a buffer. */
     if (channel->topic || channel->purpose)

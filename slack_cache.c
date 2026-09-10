@@ -135,10 +135,19 @@ slack_cache_open(struct t_weeslack_workspace *workspace)
 
     snprintf(team, sizeof(team), "%s", slack_cache_team_key(workspace));
     slack_cache_sanitize(team);
+    if (!team[0] || strcmp(team, ".") == 0 || strcmp(team, "..") == 0)
+        snprintf(team, sizeof(team), "default");
 
-    snprintf(dir, sizeof(dir), "%s/weeslack/%s", data_dir, team);
-    weechat_mkdir_parents(dir, 0755);
-    snprintf(path, sizeof(path), "%s/cache.lmdb", dir);
+    {
+        int rc1 = snprintf(dir, sizeof(dir), "%s/weeslack/%s", data_dir, team);
+        int rc2;
+        if (rc1 < 0 || (size_t)rc1 >= sizeof(dir))
+            return 0;
+        weechat_mkdir_parents(dir, 0755);
+        rc2 = snprintf(path, sizeof(path), "%s/cache.lmdb", dir);
+        if (rc2 < 0 || (size_t)rc2 >= sizeof(path))
+            return 0;
+    }
 
     c = calloc(1, sizeof(*c));
     if (!c)
