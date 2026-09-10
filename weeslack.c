@@ -126,14 +126,18 @@ weeslack_rtm_connect_cb(struct t_weeslack_workspace *workspace,
         const char *domain = NULL;
 
         if (json_object_object_get_ex(team_obj, "domain", &domain_obj))
-            domain = json_object_get_string(domain_obj);
+            domain = slack_json_str(domain_obj, NULL);
         if (json_object_object_get_ex(team_obj, "name", &name_obj))
-            team_name = json_object_get_string(name_obj);
+            team_name = slack_json_str(name_obj, NULL);
 
         if (domain && domain[0])
         {
-            free(workspace->domain);
-            workspace->domain = strdup(domain);
+            char *tmp = strdup(domain);
+            if (tmp)
+            {
+                free(workspace->domain);
+                workspace->domain = tmp;
+            }
         }
 
         /*
@@ -194,10 +198,19 @@ weeslack_rtm_connect_cb(struct t_weeslack_workspace *workspace,
         struct json_object *id_obj;
         if (json_object_object_get_ex(self_obj, "id", &id_obj))
         {
-            free(workspace->my_user_id);
-            workspace->my_user_id = strdup(json_object_get_string(id_obj));
+            char *tmp = slack_json_strdup(id_obj);
+            if (tmp)
+            {
+                free(workspace->my_user_id);
+                workspace->my_user_id = tmp;
+            }
         }
     }
+
+    if (!workspace->name)
+        workspace->name = strdup(workspace->id ? workspace->id : "slack");
+    if (!workspace->name)
+        return;
 
     slack_buffer_new_server(workspace);
 
@@ -371,7 +384,44 @@ struct t_weeslack_delayed_connect
 {
     char *token;
     char *ws_id;
+    struct t_hook *hook;
+    struct t_weeslack_delayed_connect *next;
+    struct t_weeslack_delayed_connect *prev;
 };
+
+static struct t_weeslack_delayed_connect *g_delayed_head = NULL;
+
+static void
+weeslack_delayed_unlink(struct t_weeslack_delayed_connect *ctx)
+{
+    if (!ctx)
+        return;
+    if (ctx->prev)
+        ctx->prev->next = ctx->next;
+    else
+        g_delayed_head = ctx->next;
+    if (ctx->next)
+        ctx->next->prev = ctx->prev;
+    ctx->next = ctx->prev = NULL;
+    ctx->hook = NULL;
+}
+
+static void
+weeslack_delayed_cancel_all(void)
+{
+    struct t_weeslack_delayed_connect *c = g_delayed_head, *nx;
+    while (c)
+    {
+        nx = c->next;
+        if (c->hook)
+            weechat_unhook(c->hook);
+        free(c->token);
+        free(c->ws_id);
+        free(c);
+        c = nx;
+    }
+    g_delayed_head = NULL;
+}
 
 static int
 weeslack_delayed_connect_cb(const void *pointer, void *data,
@@ -383,8 +433,20 @@ weeslack_delayed_connect_cb(const void *pointer, void *data,
     (void)data;
     (void)remaining_calls;
 
+    if (weeslack_plugin_unloading)
+    {
+        if (ctx)
+        {
+            weeslack_delayed_unlink(ctx);
+            free(ctx->token);
+            free(ctx->ws_id);
+            free(ctx);
+        }
+        return WEECHAT_RC_OK;
+    }
     if (ctx)
     {
+        weeslack_delayed_unlink(ctx);
         weeslack_connect_one_token(ctx->token, ctx->ws_id, NULL);
         free(ctx->token);
         free(ctx->ws_id);
@@ -476,8 +538,23 @@ weeslack_connect_from_config(struct t_gui_buffer *buffer)
                 idx++;
                 continue;
             }
-            weechat_hook_timer((long long)idx * 3000, 0, 1,
-                                &weeslack_delayed_connect_cb, ctx, NULL);
+            ctx->next = g_delayed_head;
+            ctx->prev = NULL;
+            if (g_delayed_head)
+                g_delayed_head->prev = ctx;
+            g_delayed_head = ctx;
+            ctx->hook = weechat_hook_timer((long long)idx * 3000, 0, 1,
+                                           &weeslack_delayed_connect_cb,
+                                           ctx, NULL);
+            if (!ctx->hook)
+            {
+                weeslack_delayed_unlink(ctx);
+                free(ctx->token);
+                free(ctx->ws_id);
+                free(ctx);
+                idx++;
+                continue;
+            }
             started++;
             if (buffer)
             {
@@ -890,10 +967,11 @@ weeslack_token_config_remove(const char *token, const char *cookie)
 {
     const char *cur;
     char *copy, *save, *tok;
-    char rebuilt[2048];
+    char *rebuilt = NULL;
+    size_t len = 0, cap = 0;
     char entry_match[1024];
-    size_t len = 0;
     int removed = 0;
+    int overflow = 0;
 
     if (!token || !token[0])
         return 0;
@@ -904,17 +982,25 @@ weeslack_token_config_remove(const char *token, const char *cookie)
 
     /* Full form as stored in config for xoxc */
     if (cookie && cookie[0])
-        snprintf(entry_match, sizeof(entry_match), "%s:%s", token, cookie);
+    {
+        if (snprintf(entry_match, sizeof(entry_match), "%s:%s",
+                     token, cookie) >= (int)sizeof(entry_match))
+            return 0;
+    }
     else
-        snprintf(entry_match, sizeof(entry_match), "%s", token);
+    {
+        if (snprintf(entry_match, sizeof(entry_match), "%s",
+                     token) >= (int)sizeof(entry_match))
+            return 0;
+    }
 
     copy = strdup(cur);
     if (!copy)
         return 0;
 
-    rebuilt[0] = '\0';
     for (tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save))
     {
+        size_t tlen;
         while (*tok == ' ' || *tok == '\t')
             tok++;
         if (!tok[0])
@@ -930,23 +1016,51 @@ weeslack_token_config_remove(const char *token, const char *cookie)
             continue;
         }
 
-        if (len > 0 && len + 1 < sizeof(rebuilt))
-            rebuilt[len++] = ',';
+        tlen = strlen(tok);
         {
-            size_t tlen = strlen(tok);
-            if (len + tlen >= sizeof(rebuilt))
-                break;
-            memcpy(rebuilt + len, tok, tlen);
-            len += tlen;
-            rebuilt[len] = '\0';
+            size_t need = len + (len > 0 ? 1 : 0) + tlen + 1;
+            if (need > cap)
+            {
+                size_t ncap = cap ? cap * 2 : 256;
+                char *nb;
+                while (ncap < need)
+                {
+                    if (ncap > 65536)
+                    {
+                        overflow = 1;
+                        break;
+                    }
+                    ncap *= 2;
+                }
+                if (overflow)
+                    break;
+                nb = realloc(rebuilt, ncap);
+                if (!nb)
+                {
+                    overflow = 1;
+                    break;
+                }
+                rebuilt = nb;
+                cap = ncap;
+            }
         }
+        if (len > 0)
+            rebuilt[len++] = ',';
+        memcpy(rebuilt + len, tok, tlen);
+        len += tlen;
+        rebuilt[len] = '\0';
     }
     free(copy);
 
-    if (!removed)
+    if (!removed || overflow)
+    {
+        free(rebuilt);
         return 0;
+    }
 
-    weechat_config_option_set(weeslack_config.token, rebuilt, 1);
+    weechat_config_option_set(weeslack_config.token,
+                              rebuilt ? rebuilt : "", 1);
+    free(rebuilt);
     return 1;
 }
 
@@ -1091,6 +1205,10 @@ weeslack_register_oauth_done(void *user_data, int ok, long http_code,
     struct json_object *json, *ok_obj, *tok_obj, *team_obj, *err_obj;
     int api_ok = 0;
 
+    /* Buffer may have closed while OAuth was in flight. */
+    if (buffer && !slack_buffer_search(buffer))
+        buffer = NULL;
+
     if (!ok || !body || !body[0])
     {
         weechat_printf(buffer,
@@ -1114,7 +1232,7 @@ weeslack_register_oauth_done(void *user_data, int ok, long http_code,
     {
         const char *err = "unknown";
         if (json_object_object_get_ex(json, "error", &err_obj))
-            err = json_object_get_string(err_obj);
+            err = slack_json_str(err_obj, "unknown");
         weechat_printf(buffer, "%sweeslack: OAuth failed: %s",
                         weechat_prefix("error"), err ? err : "unknown");
         json_object_put(json);
@@ -1123,11 +1241,18 @@ weeslack_register_oauth_done(void *user_data, int ok, long http_code,
 
     if (json_object_object_get_ex(json, "access_token", &tok_obj))
     {
-        const char *token = json_object_get_string(tok_obj);
+        const char *token = slack_json_str(tok_obj, NULL);
         const char *team = NULL;
         if (json_object_object_get_ex(json, "team_name", &team_obj))
-            team = json_object_get_string(team_obj);
-        weeslack_token_config_append(buffer, token, team);
+            team = slack_json_str(team_obj, NULL);
+        if (!token || !token[0])
+        {
+            weechat_printf(buffer,
+                            "%sweeslack: OAuth response missing access_token",
+                            weechat_prefix("error"));
+        }
+        else
+            weeslack_token_config_append(buffer, token, team);
     }
     else
     {
@@ -3795,15 +3920,17 @@ weeslack_nick_completion_cb(const void *pointer, void *data,
                 if (strcmp(weechat_infolist_string(list, "type"), "nick") == 0)
                 {
                     const char *name = weechat_infolist_string(list, "name");
-                    char at[160];
+                    char at[320];
 
-                    if (name && name[0])
+                    if (name && name[0] && strlen(name) < sizeof(at) - 2)
                     {
+                        int rc;
                         weechat_completion_list_add(completion, name, 0,
                                                      WEECHAT_LIST_POS_SORT);
-                        snprintf(at, sizeof(at), "@%s", name);
-                        weechat_completion_list_add(completion, at, 0,
-                                                     WEECHAT_LIST_POS_SORT);
+                        rc = snprintf(at, sizeof(at), "@%s", name);
+                        if (rc > 0 && (size_t)rc < sizeof(at))
+                            weechat_completion_list_add(completion, at, 0,
+                                                         WEECHAT_LIST_POS_SORT);
                         from_nicklist = 1;
                     }
                 }
@@ -3820,9 +3947,9 @@ weeslack_nick_completion_cb(const void *pointer, void *data,
         for (user = slack_user_list_global(); user; user = user->next)
         {
             const char *name = slack_user_best_name(user);
-            char at[160];
+            char at[320];
 
-            if (!name || !name[0])
+            if (!name || !name[0] || strlen(name) >= sizeof(at) - 2)
                 continue;
             /* Multi-team: only complete nicks from the focused workspace. */
             if (ws && user->workspace && user->workspace != ws)
@@ -3832,9 +3959,12 @@ weeslack_nick_completion_cb(const void *pointer, void *data,
             weechat_completion_list_add(completion, name, 0,
                                          WEECHAT_LIST_POS_SORT);
             /* @nick for complete_next / mention completion (wee-slack) */
-            snprintf(at, sizeof(at), "@%s", name);
-            weechat_completion_list_add(completion, at, 0,
-                                         WEECHAT_LIST_POS_SORT);
+            {
+                int rc = snprintf(at, sizeof(at), "@%s", name);
+                if (rc > 0 && (size_t)rc < sizeof(at))
+                    weechat_completion_list_add(completion, at, 0,
+                                                 WEECHAT_LIST_POS_SORT);
+            }
         }
     }
 
@@ -4026,8 +4156,10 @@ weeslack_thread_completion_cb(const void *pointer, void *data,
     {
         if (m->reply_count > 0 && m->hash)
         {
-            char buf[32];
-            snprintf(buf, sizeof(buf), "$%s", m->hash);
+            char buf[48];
+            int rc = snprintf(buf, sizeof(buf), "$%s", m->hash);
+            if (rc < 0 || (size_t)rc >= sizeof(buf))
+                continue;
             weechat_completion_list_add(completion, buf, 0,
                                          WEECHAT_LIST_POS_SORT);
         }
@@ -4409,14 +4541,18 @@ weeslack_upgrade_read_cb(const void *pointer, void *data,
             int type = weechat_infolist_integer(infolist, "type");
             int is_subscribed = weechat_infolist_integer(infolist, "is_subscribed");
 
-            if (id && name)
+            if (id && id[0] && name && name[0])
             {
                 struct t_slack_channel *channel = slack_channel_search(id);
+                enum slack_channel_type ctype;
+                if (type < 0 || type > SLACK_CHANNEL_TYPE_THREAD)
+                    ctype = SLACK_CHANNEL_TYPE_CHANNEL;
+                else
+                    ctype = (enum slack_channel_type)type;
                 if (!channel)
-                    channel = slack_channel_new(id, name,
-                                                 (enum slack_channel_type)type);
+                    channel = slack_channel_new(id, name, ctype);
                 if (channel)
-                    channel->is_subscribed = is_subscribed;
+                    channel->is_subscribed = is_subscribed ? 1 : 0;
             }
         }
     }
@@ -4893,13 +5029,16 @@ weeslack_command_run_cb(const void *pointer, void *data,
     if (weechat_strncasecmp(command, "/upload", 7) == 0 &&
         (command[7] == ' ' || command[7] == '\0'))
     {
-        char cmd[4096];
-
+        size_t need = strlen("/cslack upload") + (args[0] ? 1 + strlen(args) : 0) + 1;
+        char *cmd = malloc(need);
+        if (!cmd)
+            return WEECHAT_RC_OK_EAT;
         if (args[0])
-            snprintf(cmd, sizeof(cmd), "/cslack upload %s", args);
+            snprintf(cmd, need, "/cslack upload %s", args);
         else
-            snprintf(cmd, sizeof(cmd), "/cslack upload");
+            snprintf(cmd, need, "/cslack upload");
         weechat_command(buffer, cmd);
+        free(cmd);
         return WEECHAT_RC_OK_EAT;
     }
 
@@ -5550,6 +5689,8 @@ weechat_plugin_end(struct t_weechat_plugin *plugin)
     /* Closing buffers on unload must not leave Slack channels remotely. */
     weeslack_plugin_unloading = 1;
 
+    /* Cancel deferred connects before workspaces go away. */
+    weeslack_delayed_cancel_all();
     /* Cancel deferred history timer before buffers/models go away. */
     slack_event_bootstrap_quiet_cancel();
     /* Drop pending /icat jobs (Python) before script host tears down. */
@@ -5644,7 +5785,8 @@ weeslack_workspace_from_buffer(struct t_gui_buffer *buffer)
     if (n == 1)
         return only;
 
-    return weeslack_workspace_search("default");
+    /* Do not guess: multi-team with no localvar must fail explicitly. */
+    return NULL;
 }
 
 struct t_weeslack_workspace *
@@ -5676,6 +5818,9 @@ weeslack_workspace_new(const char *name, const char *token, const char *cookie)
 {
     struct t_weeslack_workspace *workspace;
 
+    if (!name || !name[0] || !token || !token[0])
+        return NULL;
+
     workspace = weeslack_workspace_search(name);
     if (workspace)
         return workspace;
@@ -5687,13 +5832,31 @@ weeslack_workspace_new(const char *name, const char *token, const char *cookie)
     workspace->id = strdup(name);
     workspace->name = strdup(name);
     workspace->token = strdup(token);
-    workspace->cookie = cookie ? strdup(cookie) : NULL;
+    workspace->cookie = (cookie && cookie[0]) ? strdup(cookie) : NULL;
+    if (!workspace->id || !workspace->name || !workspace->token)
+    {
+        free(workspace->id);
+        free(workspace->name);
+        free(workspace->token);
+        free(workspace->cookie);
+        free(workspace);
+        return NULL;
+    }
     workspace->connected = 0;
     workspace->reconnect_delay = 1;
     workspace->max_reconnect_delay = 60;
     workspace->ws = NULL;
     workspace->my_user_id = NULL;
     workspace->my_presence = strdup("active");
+    if (!workspace->my_presence)
+    {
+        free(workspace->id);
+        free(workspace->name);
+        free(workspace->token);
+        free(workspace->cookie);
+        free(workspace);
+        return NULL;
+    }
     workspace->my_manual_away = 0;
     workspace->next_workspace = weeslack_workspaces;
     workspace->prev_workspace = NULL;
@@ -5712,6 +5875,8 @@ weeslack_workspace_free(struct t_weeslack_workspace *workspace)
         return WEECHAT_RC_ERROR;
 
     weeslack_workspace_stop_bg_history(workspace);
+    /* Cancel HTTP + binary transfers owning this workspace (no callbacks). */
+    slack_http_requests_cancel(workspace);
     slack_cache_close(workspace);
 
     if (workspace->prev_workspace)
@@ -5877,18 +6042,33 @@ weeslack_record_json_ws(struct t_weeslack_workspace *workspace,
     snprintf(dir, sizeof(dir), "%s/weeslack/events", data_dir);
     weechat_mkdir_parents(dir, 0755);
 
-    now = time(NULL);
-    if (localtime_r(&now, &tm_now))
     {
-        char date_s[32];
-        snprintf(date_s, sizeof(date_s), "%04d%02d%02d",
-                 tm_now.tm_year + 1900,
-                 tm_now.tm_mon + 1,
-                 tm_now.tm_mday);
-        snprintf(path, sizeof(path), "%s/%s-%s.jsonl", dir, domain, date_s);
+        char sdom[128];
+        int rc;
+        snprintf(sdom, sizeof(sdom), "%s", domain);
+        for (char *p = sdom; *p; p++)
+        {
+            if (*p == '/' || *p == '\\' || (unsigned char)*p < 32)
+                *p = '_';
+        }
+        if (!sdom[0] || strcmp(sdom, ".") == 0 || strcmp(sdom, "..") == 0)
+            snprintf(sdom, sizeof(sdom), "default");
+        now = time(NULL);
+        if (localtime_r(&now, &tm_now))
+        {
+            char date_s[32];
+            snprintf(date_s, sizeof(date_s), "%04d%02d%02d",
+                     tm_now.tm_year + 1900,
+                     tm_now.tm_mon + 1,
+                     tm_now.tm_mday);
+            rc = snprintf(path, sizeof(path), "%s/%s-%s.jsonl",
+                          dir, sdom, date_s);
+        }
+        else
+            rc = snprintf(path, sizeof(path), "%s/%s.jsonl", dir, sdom);
+        if (rc < 0 || (size_t)rc >= sizeof(path))
+            return;
     }
-    else
-        snprintf(path, sizeof(path), "%s/%s.jsonl", dir, domain);
 
     fp = fopen(path, "a");
     if (!fp)

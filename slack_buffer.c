@@ -863,12 +863,13 @@ slack_buffer_search_by_channel(const char *channel_id)
 {
     struct t_slack_buffer *sbuf;
 
-    if (!channel_id)
+    if (!channel_id || !channel_id[0])
         return NULL;
 
     for (sbuf = slack_buffer_list; sbuf; sbuf = sbuf->next)
     {
-        if (sbuf->channel && strcmp(sbuf->channel->id, channel_id) == 0)
+        if (sbuf->channel && sbuf->channel->id &&
+            strcmp(sbuf->channel->id, channel_id) == 0)
             return sbuf;
     }
     return NULL;
@@ -922,15 +923,27 @@ slack_buffer_close_all(void)
      * Close WeeChat buffers while models are still valid so close_cb can
      * free wrappers safely. WeeChat would close them after plugin_end
      * otherwise, with dangling channel pointers (UAF → abort).
+     * Bounded: WeeChat may defer close; avoid infinite loop.
      */
-    while (slack_buffer_list)
+    int guard = 0;
+    while (slack_buffer_list && guard < 10000)
     {
-        struct t_gui_buffer *buf = slack_buffer_list->buffer;
+        struct t_slack_buffer *head = slack_buffer_list;
+        struct t_gui_buffer *buf = head->buffer;
 
+        guard++;
         if (buf)
+        {
             weechat_buffer_close(buf);
+            if (slack_buffer_list == head)
+            {
+                /* close deferred or failed: free wrapper to make progress */
+                if (guard > 100)
+                    slack_buffer_free(head);
+            }
+        }
         else
-            slack_buffer_free(slack_buffer_list);
+            slack_buffer_free(head);
     }
 }
 
@@ -1312,12 +1325,17 @@ slack_buffer_typing_set_nick(struct t_gui_buffer *buffer, const char *state,
                              const char *nick)
 {
     char signal_data[1024];
+    char nick_trunc[128];
+    int rc;
 
     if (!buffer || !state || !state[0] || !nick || !nick[0])
         return;
 
-    snprintf(signal_data, sizeof(signal_data), "0x%lx;%s;%s",
-             (unsigned long)(uintptr_t)buffer, state, nick);
+    snprintf(nick_trunc, sizeof(nick_trunc), "%s", nick);
+    rc = snprintf(signal_data, sizeof(signal_data), "0x%lx;%s;%s",
+                  (unsigned long)(uintptr_t)buffer, state, nick_trunc);
+    if (rc < 0 || (size_t)rc >= sizeof(signal_data))
+        return;
     weechat_hook_signal_send("typing_set_nick",
                              WEECHAT_HOOK_SIGNAL_STRING,
                              signal_data);

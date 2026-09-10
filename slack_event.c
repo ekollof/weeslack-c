@@ -153,13 +153,13 @@ slack_api_check_error(struct t_weeslack_workspace *workspace,
                       struct json_object *json, const char *context)
 {
     struct json_object *ok_obj;
-    if (!json_object_object_get_ex(json, "ok", &ok_obj) ||
+    if (!json || !json_object_object_get_ex(json, "ok", &ok_obj) ||
         !json_object_get_boolean(ok_obj))
     {
         struct json_object *error_obj;
         const char *error_str = "unknown";
-        if (json_object_object_get_ex(json, "error", &error_obj))
-            error_str = json_object_get_string(error_obj);
+        if (json && json_object_object_get_ex(json, "error", &error_obj))
+            error_str = slack_json_str(error_obj, "unknown");
 
         if (strcmp(error_str, "invalid_auth") == 0 ||
             strcmp(error_str, "token_revoked") == 0 ||
@@ -2367,7 +2367,9 @@ slack_event_handle(struct t_weeslack_workspace *workspace,
     if (!json_object_object_get_ex(json, "type", &type_obj))
         return;
 
-    const char *type = json_object_get_string(type_obj);
+    const char *type = slack_json_str(type_obj, NULL);
+    if (!type || !type[0])
+        return;
 
     if (strcmp(type, "hello") == 0)
     {
@@ -2703,10 +2705,14 @@ slack_event_handle(struct t_weeslack_workspace *workspace,
             struct json_object *id_obj;
             if (json_object_object_get_ex(subteam_obj, "id", &id_obj))
             {
-                const char *subteam_id = json_object_get_string(id_obj);
-                struct t_slack_subteam *st = slack_subteam_search(subteam_id);
+                const char *subteam_id = slack_json_str(id_obj, NULL);
+                struct t_slack_subteam *st;
                 char *old_handle = NULL;
                 int was_update = (strcmp(type, "subteam_updated") == 0);
+
+                if (!subteam_id || !subteam_id[0])
+                    return;
+                st = slack_subteam_search_ws(workspace, subteam_id);
 
                 if (!st)
                     st = slack_subteam_new(subteam_id, subteam_id, workspace);
@@ -2722,22 +2728,34 @@ slack_event_handle(struct t_weeslack_workspace *workspace,
 
                     if (json_object_object_get_ex(subteam_obj, "name", &name_obj))
                     {
-                        free(st->name);
-                        st->name = strdup(json_object_get_string(name_obj));
+                        char *tmp = slack_json_strdup(name_obj);
+                        if (tmp)
+                        {
+                            free(st->name);
+                            st->name = tmp;
+                        }
                     }
                     if (json_object_object_get_ex(subteam_obj, "handle",
                                                    &handle_obj))
                     {
-                        free(st->handle);
-                        st->handle = strdup(
-                            json_object_get_string(handle_obj));
+                        char *tmp = slack_json_strdup(handle_obj);
+                        if (tmp || !json_object_is_type(handle_obj,
+                                                        json_type_string))
+                        {
+                            free(st->handle);
+                            st->handle = tmp;
+                        }
                     }
                     if (json_object_object_get_ex(subteam_obj, "description",
                                                    &desc_obj))
                     {
-                        free(st->description);
-                        st->description = strdup(
-                            json_object_get_string(desc_obj));
+                        char *tmp = slack_json_strdup(desc_obj);
+                        if (tmp || !json_object_is_type(desc_obj,
+                                                        json_type_string))
+                        {
+                            free(st->description);
+                            st->description = tmp;
+                        }
                     }
 
                     /* users array on RTM subteam update */
@@ -2748,8 +2766,15 @@ slack_event_handle(struct t_weeslack_workspace *workspace,
                             json_object_is_type(users_obj, json_type_array))
                         {
                             int uc = json_object_array_length(users_obj);
-                            char **members = calloc((size_t)uc, sizeof(char *));
+                            char **members;
+                            int filled = 0;
                             int j;
+                            if (uc < 0)
+                                uc = 0;
+                            if (uc > 5000)
+                                uc = 5000;
+                            members = calloc((size_t)uc ? (size_t)uc : 1,
+                                             sizeof(char *));
                             if (members)
                             {
                                 for (j = 0; j < st->members_count; j++)
@@ -2759,11 +2784,12 @@ slack_event_handle(struct t_weeslack_workspace *workspace,
                                 {
                                     struct json_object *u =
                                         json_object_array_get_idx(users_obj, j);
-                                    const char *uid = json_object_get_string(u);
-                                    members[j] = uid ? strdup(uid) : NULL;
+                                    char *s = slack_json_strdup(u);
+                                    if (s)
+                                        members[filled++] = s;
                                 }
                                 st->members = members;
-                                st->members_count = uc;
+                                st->members_count = filled;
                             }
                         }
                     }
@@ -7206,8 +7232,7 @@ slack_event_members_cb(struct t_weeslack_workspace *workspace,
 
     if (return_code != 0 || !output)
     {
-        if (ctx->total == 0)
-            channel->members_loaded = 0;
+        channel->members_loaded = 0;
         free(ctx);
         return;
     }
@@ -7215,16 +7240,14 @@ slack_event_members_cb(struct t_weeslack_workspace *workspace,
     struct json_object *json = slack_json_decode(output);
     if (!json)
     {
-        if (ctx->total == 0)
-            channel->members_loaded = 0;
+        channel->members_loaded = 0;
         free(ctx);
         return;
     }
 
     if (slack_api_check_error(workspace, json, "conversations.members"))
     {
-        if (ctx->total == 0)
-            channel->members_loaded = 0;
+        channel->members_loaded = 0;
         json_object_put(json);
         free(ctx);
         return;
@@ -7235,16 +7258,19 @@ slack_event_members_cb(struct t_weeslack_workspace *workspace,
         sbuf = channel->buffer ? slack_buffer_search(channel->buffer) : NULL;
 
     struct json_object *members_obj;
-    if (json_object_object_get_ex(json, "members", &members_obj) && sbuf)
+    if (json_object_object_get_ex(json, "members", &members_obj) && sbuf &&
+        json_object_is_type(members_obj, json_type_array))
     {
         int count = json_object_array_length(members_obj);
+        if (count < 0)
+            count = 0;
         for (int i = 0; i < count; i++)
         {
             struct json_object *m = json_object_array_get_idx(members_obj, i);
-            const char *uid = json_object_get_string(m);
+            const char *uid = slack_json_str(m, NULL);
             struct t_slack_user *user;
 
-            if (!uid)
+            if (!uid || !uid[0])
                 continue;
 
             /*
@@ -7252,7 +7278,7 @@ slack_event_members_cb(struct t_weeslack_workspace *workspace,
              * get users.info; is_bot accounts are stored as bots and never
              * nicklisted. Do not invent stubs for the roster.
              */
-            user = slack_user_search(uid);
+            user = slack_user_search_ws(workspace, uid);
             if (!user)
             {
                 if (ctx->unknown_lookups < SLACK_MEMBERS_MAX_USERINFO)
@@ -7260,6 +7286,14 @@ slack_event_members_cb(struct t_weeslack_workspace *workspace,
                     slack_event_members_request_userinfo(workspace,
                                                         channel->id, uid);
                     ctx->unknown_lookups++;
+                }
+                else if (ctx->unknown_lookups == SLACK_MEMBERS_MAX_USERINFO)
+                {
+                    ctx->unknown_lookups++;
+                    SLACK_WS_PRINTF(workspace,
+                                    "%sweeslack: members: userinfo cap reached, "
+                                    "roster may be partial (use /cslack names)",
+                                    weechat_prefix("network"));
                 }
                 continue;
             }
@@ -8174,8 +8208,9 @@ slack_event_upload_url_cb(struct t_weeslack_workspace *workspace,
     }
 
     /* Binary PUT via libcurl multi (async; no external curl CLI). */
-    if (!slack_http_curl_put_file(ctx->upload_url, ctx->file_path, NULL,
-                                  slack_event_upload_put_done, ctx))
+    if (!slack_http_curl_put_file_ws(ctx->workspace, ctx->upload_url,
+                                     ctx->file_path, NULL,
+                                     slack_event_upload_put_done, ctx, NULL))
     {
         slack_event_upload_printf(ctx, 1, "could not start file PUT");
         slack_event_upload_ctx_free(ctx);
@@ -8470,11 +8505,29 @@ slack_event_open_dm(struct t_weeslack_workspace *workspace,
         return;
     }
 
-    /* Include self in MPDM members (Slack expects it). */
+    /* Include self in MPDM members (Slack expects it). Token-wise match. */
     if (n_users > 1 && workspace->my_user_id && workspace->my_user_id[0])
     {
         const char *me = workspace->my_user_id;
-        if (!strstr(users_csv, me))
+        int has_self = 0;
+        {
+            char *tmp = strdup(users_csv);
+            if (tmp)
+            {
+                char *save = NULL, *tok = strtok_r(tmp, ",", &save);
+                while (tok)
+                {
+                    if (strcmp(tok, me) == 0)
+                    {
+                        has_self = 1;
+                        break;
+                    }
+                    tok = strtok_r(NULL, ",", &save);
+                }
+                free(tmp);
+            }
+        }
+        if (!has_self)
         {
             size_t mlen = strlen(me);
             if (csv_len + mlen + 2 < sizeof(users_csv))
@@ -9039,6 +9092,8 @@ slack_event_presence_subscribe(struct t_weeslack_workspace *workspace)
     {
         if (!u->id || !u->id[0])
             continue;
+        if (u->workspace && u->workspace != workspace)
+            continue;
         if (slack_user_hide_from_nicklist(u))
             continue;
         json_object_array_add(ids, json_object_new_string(u->id));
@@ -9437,13 +9492,26 @@ slack_event_react(struct t_weeslack_workspace *workspace,
         size_t n = strlen(e);
         if (n >= 2 && e[n - 1] == ':')
         {
-            if (n - 2 < sizeof(name))
-            {
-                memcpy(name, e + 1, n - 2);
-                name[n - 2] = '\0';
-                e = name;
-            }
+            if (n - 2 == 0 || n - 2 >= sizeof(name))
+                return;
+            memcpy(name, e + 1, n - 2);
+            name[n - 2] = '\0';
+            e = name;
         }
+        else
+        {
+            return;
+        }
+    }
+    if (!e[0])
+        return;
+    /* Slack emoji names: lowercase alnum plus _ + - . */
+    for (const char *c = e; *c; c++)
+    {
+        unsigned char ch = (unsigned char)*c;
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+              ch == '_' || ch == '+' || ch == '-' || ch == '.'))
+            return;
     }
 
     {
@@ -10328,6 +10396,50 @@ slack_event_sanitize_path_component(char *s)
         if (*s == '/' || *s == '\\' || (unsigned char)*s < 32)
             *s = '_';
     }
+    /* Reject . / .. after sanitize (checked by callers via helper below). */
+}
+
+static int
+slack_event_path_component_ok(const char *s)
+{
+    if (!s || !s[0])
+        return 0;
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0)
+        return 0;
+    return 1;
+}
+
+/* Only send Authorization to Slack file hosts. */
+static int
+slack_event_url_allows_auth(const char *url)
+{
+    const char *host;
+    size_t hlen;
+    if (!url)
+        return 0;
+    if (strncmp(url, "https://", 8) != 0)
+        return 0;
+    host = url + 8;
+    {
+        const char *end = strchr(host, '/');
+        hlen = end ? (size_t)(end - host) : strlen(host);
+    }
+    if (hlen == 0 || hlen >= 256)
+        return 0;
+    {
+        char h[256];
+        memcpy(h, host, hlen);
+        h[hlen] = '\0';
+        /* files.slack.com, *.slack.com, *.slack-files.com, slack-files.com */
+        if (strcmp(h, "files.slack.com") == 0 ||
+            strcmp(h, "slack-files.com") == 0)
+            return 1;
+        if (hlen > 10 && strcmp(h + hlen - 10, ".slack.com") == 0)
+            return 1;
+        if (hlen > 16 && strcmp(h + hlen - 16, ".slack-files.com") == 0)
+            return 1;
+    }
+    return 0;
 }
 
 /*
@@ -10422,6 +10534,8 @@ slack_event_download_build_path(char *path, size_t path_size,
     else
         snprintf(origin_s, sizeof(origin_s), "misc");
     slack_event_sanitize_path_component(origin_s);
+    if (!slack_event_path_component_ok(origin_s))
+        snprintf(origin_s, sizeof(origin_s), "misc");
 
     now = time(NULL);
     if (localtime_r(&now, &tm_now))
@@ -10458,6 +10572,8 @@ slack_event_download_build_path(char *path, size_t path_size,
     if (!name_s[0])
         snprintf(name_s, sizeof(name_s), "download.bin");
     slack_event_sanitize_path_component(name_s);
+    if (!slack_event_path_component_ok(name_s))
+        snprintf(name_s, sizeof(name_s), "download.bin");
 
     /* <root>/weeslack/<origin>/<YYYY-MM-DD> */
     snprintf(dir, sizeof(dir), "%s/weeslack/%s/%s", root, origin_s, date_s);
@@ -10582,8 +10698,10 @@ slack_event_dl_pending_pump(void)
             continue;
         }
 
-        if (!slack_http_curl_get_file(p->url, p->path, p->auth, p->cookie,
-                                      slack_event_download_done, ctx))
+        if (!slack_http_curl_get_file_ws(p->workspace, p->url, p->path,
+                                           p->auth, p->cookie,
+                                           slack_event_download_done, ctx,
+                                           NULL))
         {
             /* Still full or start failed — requeue front and stop. */
             free(ctx->path);
@@ -10709,6 +10827,16 @@ slack_event_download_file_ex(struct t_weeslack_workspace *workspace,
         return;
     }
 
+    /* Never exfiltrate Bearer to non-Slack hosts (remote-influenced URLs). */
+    if (!slack_event_url_allows_auth(url))
+    {
+        if (hist_gate)
+            slack_event_hist_gate_done_one(hist_gate);
+        free(ctx->path);
+        free(ctx->mimetype);
+        free(ctx);
+        return;
+    }
     snprintf(auth, sizeof(auth), "Bearer %s", workspace->token);
     if (workspace->cookie && workspace->cookie[0])
     {
@@ -10718,8 +10846,8 @@ slack_event_download_file_ex(struct t_weeslack_workspace *workspace,
         cookie = cookie_h;
     }
 
-    if (!slack_http_curl_get_file(url, path, auth, cookie,
-                                  slack_event_download_done, ctx))
+    if (!slack_http_curl_get_file_ws(workspace, url, path, auth, cookie,
+                                     slack_event_download_done, ctx, NULL))
     {
         /* Queue for when a multi slot frees (history dump). */
         struct t_slack_dl_pending *p = calloc(1, sizeof(*p));
