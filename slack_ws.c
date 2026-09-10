@@ -2,16 +2,30 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <assert.h>
 #include <sys/socket.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/bio.h>
 #include <openssl/rand.h>
+#include <openssl/x509v3.h>
 
 #include "weeslack.h"
 #include "slack_ws.h"
 #include "slack_http.h"
 #include "slack_event.h"
+
+enum {
+    SLACK_WS_MAX_FRAME = (1 << 20) * 2,   /* 2MB single frame cap */
+    SLACK_WS_MAX_HEADER = 32 * 1024,      /* 32KB HTTP handshake cap */
+    SLACK_WS_MAX_BUFFER = 16 * 1024 * 1024, /* 16MB total buffered cap */
+    SLACK_WS_MAX_FRAG = 8 * 1024 * 1024,  /* 8MB fragmented message cap */
+};
+
+static_assert(SLACK_WS_MAX_FRAME <= SLACK_WS_MAX_BUFFER,
+              "frame cap must fit in buffer cap");
+static_assert(SLACK_WS_MAX_FRAG <= SLACK_WS_MAX_BUFFER,
+              "frag cap must fit in buffer cap");
 
 struct t_slack_ws *slack_ws_list = NULL;
 
@@ -57,23 +71,55 @@ slack_ws_parse_url(const char *url, char *host, size_t host_size,
     if (host_len == 0 || host_len >= host_size)
         return -1;
 
-    /* host may be host:port */
-    colon = memchr(p, ':', host_len);
-    if (colon)
+    /* host may be host:port — bracket-aware for IPv6 [::1]:443 */
+    if (p[0] == '[')
     {
-        size_t hlen = (size_t)(colon - p);
-        if (hlen == 0 || hlen >= host_size)
+        const char *end = memchr(p, ']', host_len);
+        if (!end)
             return -1;
-        memcpy(host, p, hlen);
-        host[hlen] = '\0';
-        *port = atoi(colon + 1);
-        if (*port <= 0)
-            *port = 443;
+        {
+            size_t hlen = (size_t)(end - p) + 1; /* include brackets */
+            if (hlen >= host_size)
+                return -1;
+            memcpy(host, p, hlen);
+            host[hlen] = '\0';
+        }
+        if ((size_t)(end - p) + 1 < host_len && end[1] == ':')
+        {
+            char *e = NULL;
+            long pv = strtol(end + 2, &e, 10);
+            if (e && *e == '\0' && pv >= 1 && pv <= 65535)
+                *port = (int)pv;
+            else
+                return -1;
+        }
     }
     else
     {
-        memcpy(host, p, host_len);
-        host[host_len] = '\0';
+        colon = memchr(p, ':', host_len);
+        /* reject ambiguous bare IPv6 (multiple colons, no brackets) */
+        if (colon && memchr(colon + 1, ':', (size_t)((p + host_len) - (colon + 1))))
+            return -1;
+        if (colon)
+        {
+            size_t hlen = (size_t)(colon - p);
+            if (hlen == 0 || hlen >= host_size)
+                return -1;
+            memcpy(host, p, hlen);
+            host[hlen] = '\0';
+            {
+                char *e = NULL;
+                long pv = strtol(colon + 1, &e, 10);
+                if (!e || *e != '\0' || pv < 1 || pv > 65535)
+                    return -1;
+                *port = (int)pv;
+            }
+        }
+        else
+        {
+            memcpy(host, p, host_len);
+            host[host_len] = '\0';
+        }
     }
 
     if (strlen(slash) >= path_size)
@@ -110,6 +156,7 @@ slack_ws_new(struct t_weeslack_workspace *workspace)
     if (slack_ws_list)
         slack_ws_list->prev = ws;
     slack_ws_list = ws;
+    ws->use_tls = 1;
 
     return ws;
 }
@@ -131,16 +178,51 @@ slack_ws_free(struct t_slack_ws *ws)
         ws->next->prev = ws->prev;
 
     free(ws->recv_buffer);
+    free(ws->frag_buffer);
     free(ws);
 }
 
-static void
+static int
 slack_ws_send_raw(struct t_slack_ws *ws, const void *data, size_t len)
 {
-    if (ws->ssl)
-        SSL_write(ws->ssl, data, (int)len);
-    else
-        send(ws->fd, data, len, 0);
+    size_t sent = 0;
+    if (!ws || !data)
+        return -1;
+    if (len == 0)
+        return 0;
+    if (len > (size_t)0x7fffffff)
+        return -1;
+    while (sent < len)
+    {
+        ssize_t n;
+        if (ws->ssl)
+        {
+            int w = (int)(len - sent);
+            n = SSL_write(ws->ssl, (const char *)data + sent, w);
+            if (n <= 0)
+            {
+                int e = SSL_get_error(ws->ssl, (int)n);
+                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
+                    return -1; /* caller may retry on next fd event */
+                return -1;
+            }
+        }
+        else
+        {
+            if (ws->fd < 0)
+                return -1;
+            n = send(ws->fd, (const char *)data + sent, len - sent, MSG_NOSIGNAL);
+            if (n < 0)
+                return -1;
+            if (n == 0)
+                return -1;
+        }
+        sent += (size_t)n;
+        /* SSL_write may accept partial; loop until done */
+        if (ws->ssl && sent < len && (len - sent) > 0)
+            continue;
+    }
+    return 0;
 }
 
 /* RFC 6455: client-to-server frames MUST be masked. */
@@ -199,11 +281,17 @@ slack_ws_send_frame(struct t_slack_ws *ws, unsigned char opcode,
             masked[i] = ((const unsigned char *)payload)[i] ^ mask[i % 4];
     }
 
-    slack_ws_send_raw(ws, header, header_len);
+    if (slack_ws_send_raw(ws, header, header_len) != 0)
+    {
+        free(masked);
+        return -1;
+    }
     if (masked)
     {
-        slack_ws_send_raw(ws, masked, len);
+        int rc = slack_ws_send_raw(ws, masked, len);
         free(masked);
+        if (rc != 0)
+            return -1;
     }
 
     return 0;
@@ -212,9 +300,16 @@ slack_ws_send_frame(struct t_slack_ws *ws, unsigned char opcode,
 static ssize_t
 slack_ws_recv_raw(struct t_slack_ws *ws, void *buf, size_t len)
 {
+    size_t want = len;
+    if (!ws || !buf || len == 0)
+        return -1;
+    if (want > (size_t)0x3fffffff)
+        want = (size_t)0x3fffffff;
     if (ws->ssl)
-        return SSL_read(ws->ssl, buf, (int)len);
-    return recv(ws->fd, buf, len, 0);
+        return SSL_read(ws->ssl, buf, (int)want);
+    if (ws->fd < 0)
+        return -1;
+    return recv(ws->fd, buf, want, 0);
 }
 
 static void
@@ -252,6 +347,8 @@ slack_ws_consume_frames(struct t_slack_ws *ws)
         size_t payload_offset = 2;
         size_t payload_len = buf[1] & 0x7F;
         int masked = (buf[1] & 0x80) != 0;
+        unsigned char mask_key[4] = {0, 0, 0, 0};
+        size_t i;
 
         if (payload_len == 126)
         {
@@ -262,23 +359,66 @@ slack_ws_consume_frames(struct t_slack_ws *ws)
         }
         else if (payload_len == 127)
         {
+            uint64_t wide = 0;
+            int j;
             if (ws->recv_buffer_len < 10)
                 return;
-            payload_len = 0;
-            for (int i = 0; i < 8; i++)
-                payload_len = (payload_len << 8) | (size_t)buf[2 + i];
+            /* Reject non-minimal or absurd lengths up front. */
+            if (buf[2] & 0x80)
+            {
+                SLACK_WS_PRINTF(ws->workspace,
+                                "%sweeslack: websocket frame too large, reconnecting",
+                                weechat_prefix("error"));
+                ws->connected = 0;
+                slack_ws_reconnect(ws);
+                return;
+            }
+            for (j = 0; j < 8; j++)
+                wide = (wide << 8) | (uint64_t)buf[2 + j];
+            if (wide > (uint64_t)SLACK_WS_MAX_FRAME)
+            {
+                SLACK_WS_PRINTF(ws->workspace,
+                                "%sweeslack: websocket frame too large, reconnecting",
+                                weechat_prefix("error"));
+                ws->connected = 0;
+                slack_ws_reconnect(ws);
+                return;
+            }
+            payload_len = (size_t)wide;
             payload_offset = 10;
         }
 
-        if (masked)
-            payload_offset += 4;
+        if (payload_len > (size_t)SLACK_WS_MAX_FRAME)
+        {
+            SLACK_WS_PRINTF(ws->workspace,
+                            "%sweeslack: websocket frame too large, reconnecting",
+                            weechat_prefix("error"));
+            ws->connected = 0;
+            slack_ws_reconnect(ws);
+            return;
+        }
 
-        if (ws->recv_buffer_len < payload_offset + payload_len)
+        if (masked)
+        {
+            if (ws->recv_buffer_len < payload_offset + 4)
+                return;
+            memcpy(mask_key, buf + payload_offset, 4);
+            payload_offset += 4;
+        }
+
+        /* Overflow-safe readiness check. */
+        if (payload_len > ws->recv_buffer_len ||
+            payload_offset > ws->recv_buffer_len - payload_len)
             return;
 
         if (opcode == 0x8)
         {
-            /* close frame */
+            /* close frame: echo close then reconnect */
+            unsigned char code[2] = {0x03, 0xE8};
+            size_t echo_len = payload_len >= 2 ? 2 : 0;
+            if (echo_len == 2)
+                memcpy(code, ws->recv_buffer + payload_offset, 2);
+            slack_ws_send_frame(ws, 0x8, echo_len ? code : NULL, echo_len);
             ws->connected = 0;
             slack_ws_reconnect(ws);
             return;
@@ -286,23 +426,127 @@ slack_ws_consume_frames(struct t_slack_ws *ws)
 
         if (opcode == 0x9)
         {
-            /* ping → pong with same payload */
-            slack_ws_send_frame(ws, 0xA,
-                                ws->recv_buffer + payload_offset, payload_len);
+            /* ping → pong with same payload (unmasked copy) */
+            char *tmp = NULL;
+            if (payload_len > 0)
+            {
+                size_t k;
+                tmp = malloc(payload_len);
+                if (!tmp)
+                    return;
+                memcpy(tmp, ws->recv_buffer + payload_offset, payload_len);
+                if (masked)
+                    for (k = 0; k < payload_len; k++)
+                        tmp[k] ^= mask_key[k % 4];
+            }
+            slack_ws_send_frame(ws, 0xA, tmp, payload_len);
+            free(tmp);
         }
         else if (opcode == 0xA)
         {
             /* pong — ignore */
         }
-        else if ((opcode == 0x1 || opcode == 0x0) && fin)
+        else if (opcode == 0x2)
         {
-            char *text = malloc(payload_len + 1);
-            if (text)
+            /* binary — not used by Slack RTM; drop explicitly */
+            weeslack_debug_at(4, "ws: ignoring binary frame (%zu bytes)",
+                              payload_len);
+        }
+        else if (opcode == 0x1 || opcode == 0x0)
+        {
+            /* text or continuation; reassemble when FIN==0 */
+            size_t total = payload_len;
+            char *text = NULL;
+            if (!fin)
             {
-                memcpy(text, ws->recv_buffer + payload_offset, payload_len);
-                text[payload_len] = '\0';
-                slack_ws_handle_frame(ws, text, payload_len);
-                free(text);
+                if (ws->frag_len + payload_len > (size_t)SLACK_WS_MAX_FRAG ||
+                    ws->frag_len + payload_len < ws->frag_len)
+                {
+                    free(ws->frag_buffer);
+                    ws->frag_buffer = NULL;
+                    ws->frag_len = 0;
+                    ws->frag_in_progress = 0;
+                    SLACK_WS_PRINTF(ws->workspace,
+                                    "%sweeslack: fragmented frame too large, reconnecting",
+                                    weechat_prefix("error"));
+                    ws->connected = 0;
+                    slack_ws_reconnect(ws);
+                    return;
+                }
+                {
+                    char *nb = realloc(ws->frag_buffer,
+                                       ws->frag_len + payload_len + 1);
+                    if (!nb)
+                        return;
+                    ws->frag_buffer = nb;
+                    memcpy(ws->frag_buffer + ws->frag_len,
+                           ws->recv_buffer + payload_offset, payload_len);
+                    /* Each frame is masked independently from index 0. */
+                    if (masked)
+                        for (i = 0; i < payload_len; i++)
+                            ws->frag_buffer[ws->frag_len + i] ^=
+                                mask_key[i % 4];
+                    ws->frag_len += payload_len;
+                    ws->frag_buffer[ws->frag_len] = '\0';
+                    ws->frag_in_progress = 1;
+                }
+            }
+            else
+            {
+                if (ws->frag_in_progress)
+                {
+                    if (ws->frag_len + payload_len > (size_t)SLACK_WS_MAX_FRAG)
+                    {
+                        free(ws->frag_buffer);
+                        ws->frag_buffer = NULL;
+                        ws->frag_len = 0;
+                        ws->frag_in_progress = 0;
+                        ws->connected = 0;
+                        slack_ws_reconnect(ws);
+                        return;
+                    }
+                    total = ws->frag_len + payload_len;
+                    text = malloc(total + 1);
+                    if (!text)
+                        return;
+                    if (ws->frag_len > 0)
+                        memcpy(text, ws->frag_buffer, ws->frag_len);
+                    memcpy(text + ws->frag_len,
+                           ws->recv_buffer + payload_offset, payload_len);
+                    if (masked)
+                        for (i = 0; i < payload_len; i++)
+                            text[ws->frag_len + i] ^= mask_key[i % 4];
+                    /* frag_buffer was already unmasked on append */
+                    text[total] = '\0';
+                    free(ws->frag_buffer);
+                    ws->frag_buffer = NULL;
+                    ws->frag_len = 0;
+                    ws->frag_in_progress = 0;
+                }
+                else
+                {
+                    if (opcode == 0x0)
+                    {
+                        /* stray continuation; drop */
+                    }
+                    else
+                    {
+                        text = malloc(payload_len + 1);
+                        if (!text)
+                            return;
+                        memcpy(text, ws->recv_buffer + payload_offset,
+                               payload_len);
+                        if (masked)
+                            for (i = 0; i < payload_len; i++)
+                                text[i] ^= mask_key[i % 4];
+                        text[payload_len] = '\0';
+                    }
+                }
+                if (text)
+                {
+                    slack_ws_handle_frame(ws, text, total);
+                    free(text);
+                }
             }
         }
 
@@ -340,16 +584,55 @@ slack_ws_process_handshake(struct t_slack_ws *ws, const char *data, size_t len)
 {
     size_t i;
 
+    if (!ws || !data)
+        return;
+    if (len == 0)
+        return;
     /* append to buffer first so multi-packet HTTP responses work */
     {
         size_t new_len = ws->recv_buffer_len + len;
-        char *new_buf = realloc(ws->recv_buffer, new_len + 1);
-        if (!new_buf)
+        if (new_len > (size_t)SLACK_WS_MAX_HEADER + 1024)
+        {
+            SLACK_WS_PRINTF(ws->workspace,
+                            "%sweeslack: websocket handshake too large, reconnecting",
+                            weechat_prefix("error"));
+            ws->connected = 0;
+            slack_ws_reconnect(ws);
             return;
-        ws->recv_buffer = new_buf;
-        memcpy(ws->recv_buffer + ws->recv_buffer_len, data, len);
-        ws->recv_buffer_len = new_len;
-        ws->recv_buffer[new_len] = '\0';
+        }
+        {
+            char *new_buf = realloc(ws->recv_buffer, new_len + 1);
+            if (!new_buf)
+                return;
+            ws->recv_buffer = new_buf;
+            memcpy(ws->recv_buffer + ws->recv_buffer_len, data, len);
+            ws->recv_buffer_len = new_len;
+            ws->recv_buffer[new_len] = '\0';
+        }
+    }
+
+    if (ws->recv_buffer_len > (size_t)SLACK_WS_MAX_HEADER + 1024)
+    {
+        size_t k;
+        int found = 0;
+        for (k = 0; k + 3 < ws->recv_buffer_len; k++)
+        {
+            if (ws->recv_buffer[k] == '\r' && ws->recv_buffer[k + 1] == '\n' &&
+                ws->recv_buffer[k + 2] == '\r' && ws->recv_buffer[k + 3] == '\n')
+            {
+                found = 1;
+                break;
+            }
+        }
+        if (!found)
+        {
+            SLACK_WS_PRINTF(ws->workspace,
+                            "%sweeslack: websocket handshake too large, reconnecting",
+                            weechat_prefix("error"));
+            ws->connected = 0;
+            slack_ws_reconnect(ws);
+            return;
+        }
     }
 
     for (i = 0; i + 3 < ws->recv_buffer_len; i++)
@@ -357,9 +640,10 @@ slack_ws_process_handshake(struct t_slack_ws *ws, const char *data, size_t len)
         if (ws->recv_buffer[i] == '\r' && ws->recv_buffer[i + 1] == '\n' &&
             ws->recv_buffer[i + 2] == '\r' && ws->recv_buffer[i + 3] == '\n')
         {
-            /* Require 101 Switching Protocols */
+            /* Accept HTTP/1.0 or HTTP/1.1 101 Switching Protocols */
             if (ws->recv_buffer_len < 12 ||
-                strncmp(ws->recv_buffer, "HTTP/1.1 101", 12) != 0)
+                (strncmp(ws->recv_buffer, "HTTP/1.1 101", 12) != 0 &&
+                 strncmp(ws->recv_buffer, "HTTP/1.0 101", 12) != 0))
             {
                 char preview[120];
                 size_t plen = ws->recv_buffer_len < 119 ? ws->recv_buffer_len : 119;
@@ -375,19 +659,30 @@ slack_ws_process_handshake(struct t_slack_ws *ws, const char *data, size_t len)
 
             ws->handshake_done = 1;
 
-            size_t remaining = ws->recv_buffer_len - (i + 4);
-            if (remaining > 0)
-                memmove(ws->recv_buffer, ws->recv_buffer + i + 4, remaining);
-            ws->recv_buffer_len = remaining;
-            if (remaining == 0)
             {
-                free(ws->recv_buffer);
-                ws->recv_buffer = NULL;
-            }
-            else
-            {
-                ws->recv_buffer[remaining] = '\0';
-                slack_ws_consume_frames(ws);
+                size_t remaining = ws->recv_buffer_len - (i + 4);
+                if (remaining > 0)
+                    memmove(ws->recv_buffer, ws->recv_buffer + i + 4, remaining);
+                ws->recv_buffer_len = remaining;
+                if (remaining == 0)
+                {
+                    free(ws->recv_buffer);
+                    ws->recv_buffer = NULL;
+                }
+                else
+                {
+                    if (remaining > (size_t)SLACK_WS_MAX_BUFFER)
+                    {
+                        free(ws->recv_buffer);
+                        ws->recv_buffer = NULL;
+                        ws->recv_buffer_len = 0;
+                        ws->connected = 0;
+                        slack_ws_reconnect(ws);
+                        return;
+                    }
+                    ws->recv_buffer[remaining] = '\0';
+                    slack_ws_consume_frames(ws);
+                }
             }
             return;
         }
@@ -409,7 +704,14 @@ slack_ws_read_cb(const void *pointer, void *data, int fd)
 
     if (!ws->tls_handshake_done)
     {
-        int rc = SSL_do_handshake(ws->ssl);
+        int rc;
+        if (!ws->ssl)
+        {
+            ws->connected = 0;
+            slack_ws_reconnect(ws);
+            return WEECHAT_RC_OK;
+        }
+        rc = SSL_do_handshake(ws->ssl);
         if (rc != 1)
         {
             int ssl_err = SSL_get_error(ws->ssl, rc);
@@ -419,15 +721,33 @@ slack_ws_read_cb(const void *pointer, void *data, int fd)
             SLACK_WS_PRINTF(ws->workspace,
                             "%sweeslack: TLS handshake failed for %s (ssl_err=%d)",
                             weechat_prefix("error"),
-                            ws->workspace->name, ssl_err);
+                            ws->workspace ? ws->workspace->name : "?",
+                            ssl_err);
             ws->connected = 0;
             slack_ws_reconnect(ws);
             return WEECHAT_RC_OK;
         }
 
+        if (ws->use_tls)
+        {
+            long vr = SSL_get_verify_result(ws->ssl);
+            if (vr != X509_V_OK)
+            {
+                SLACK_WS_PRINTF(ws->workspace,
+                                "%sweeslack: TLS certificate verify failed for %s: %s",
+                                weechat_prefix("error"),
+                                ws->workspace ? ws->workspace->name : "?",
+                                X509_verify_cert_error_string(vr));
+                ws->connected = 0;
+                slack_ws_reconnect(ws);
+                return WEECHAT_RC_OK;
+            }
+        }
+
         ws->tls_handshake_done = 1;
         SLACK_WS_PRINTF(ws->workspace, "%sweeslack: TLS handshake complete for %s",
-                        weechat_prefix("network"), ws->workspace->name);
+                        weechat_prefix("network"),
+                        ws->workspace ? ws->workspace->name : "?");
 
         slack_ws_send_handshake(ws);
         return WEECHAT_RC_OK;
@@ -442,7 +762,9 @@ slack_ws_read_cb(const void *pointer, void *data, int fd)
             return WEECHAT_RC_OK;
 
         SLACK_WS_PRINTF(ws->workspace, "%sweeslack: connection lost to %s",
-                        weechat_prefix("error"), ws->workspace->name);
+                        weechat_prefix("error"),
+                        (ws->workspace && ws->workspace->name) ?
+                            ws->workspace->name : "?");
         ws->connected = 0;
         slack_ws_reconnect(ws);
         return WEECHAT_RC_OK;
@@ -463,14 +785,25 @@ slack_ws_read_cb(const void *pointer, void *data, int fd)
     /* append application data and parse frames */
     {
         size_t new_len = ws->recv_buffer_len + (size_t)n;
-        char *new_buf = realloc(ws->recv_buffer, new_len + 1);
-        if (!new_buf)
+        if (new_len > (size_t)SLACK_WS_MAX_BUFFER)
+        {
+            SLACK_WS_PRINTF(ws->workspace,
+                            "%sweeslack: websocket buffer overflow, reconnecting",
+                            weechat_prefix("error"));
+            ws->connected = 0;
+            slack_ws_reconnect(ws);
             return WEECHAT_RC_OK;
-        ws->recv_buffer = new_buf;
-        memcpy(ws->recv_buffer + ws->recv_buffer_len, buf, (size_t)n);
-        ws->recv_buffer_len = new_len;
-        ws->recv_buffer[new_len] = '\0';
-        slack_ws_consume_frames(ws);
+        }
+        {
+            char *new_buf = realloc(ws->recv_buffer, new_len + 1);
+            if (!new_buf)
+                return WEECHAT_RC_OK;
+            ws->recv_buffer = new_buf;
+            memcpy(ws->recv_buffer + ws->recv_buffer_len, buf, (size_t)n);
+            ws->recv_buffer_len = new_len;
+            ws->recv_buffer[new_len] = '\0';
+            slack_ws_consume_frames(ws);
+        }
     }
 
     return WEECHAT_RC_OK;
@@ -529,42 +862,45 @@ slack_ws_send_handshake(struct t_slack_ws *ws)
     char path[1024];
     int port;
     char handshake[2048];
+    int hlen;
 
-    if (!ws->workspace->ws_url)
+    if (!ws || !ws->workspace || !ws->workspace->ws_url)
         return;
 
     if (slack_ws_parse_url(ws->workspace->ws_url, host, sizeof(host),
                            path, sizeof(path), &port) != 0)
     {
         SLACK_WS_PRINTF(ws->workspace,
-                        "%sweeslack: invalid websocket URL: %s",
-                        weechat_prefix("error"), ws->workspace->ws_url);
+                        "%sweeslack: invalid websocket URL",
+                        weechat_prefix("error"));
         return;
     }
 
     /* Fixed test key is fine for Slack; server does not validate challenge. */
     if (port == 443 || port == 80)
     {
-        snprintf(handshake, sizeof(handshake),
-                 "GET %s HTTP/1.1\r\n"
-                 "Host: %s\r\n"
-                 "Upgrade: websocket\r\n"
-                 "Connection: Upgrade\r\n"
-                 "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                 "Sec-WebSocket-Version: 13\r\n"
-                 "\r\n", path, host);
+        hlen = snprintf(handshake, sizeof(handshake),
+                        "GET %s HTTP/1.1\r\n"
+                        "Host: %s\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                        "Sec-WebSocket-Version: 13\r\n"
+                        "\r\n", path, host);
     }
     else
     {
-        snprintf(handshake, sizeof(handshake),
-                 "GET %s HTTP/1.1\r\n"
-                 "Host: %s:%d\r\n"
-                 "Upgrade: websocket\r\n"
-                 "Connection: Upgrade\r\n"
-                 "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                 "Sec-WebSocket-Version: 13\r\n"
-                 "\r\n", path, host, port);
+        hlen = snprintf(handshake, sizeof(handshake),
+                        "GET %s HTTP/1.1\r\n"
+                        "Host: %s:%d\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                        "Sec-WebSocket-Version: 13\r\n"
+                        "\r\n", path, host, port);
     }
+    if (hlen < 0 || (size_t)hlen >= sizeof(handshake))
+        return;
     slack_ws_send_raw(ws, handshake, strlen(handshake));
 }
 
@@ -589,53 +925,104 @@ slack_ws_connect_cb(const void *pointer, void *data,
 
     if (status == WEECHAT_HOOK_CONNECT_OK)
     {
+        int use_tls;
         ws->fd = sock;
         ws->reconnect_delay = 1;
 
-        if (!g_ssl_ctx)
+        if (!ws->workspace || !ws->workspace->ws_url)
         {
-            g_ssl_ctx = SSL_CTX_new(TLS_client_method());
+            close(sock);
+            ws->fd = -1;
+            return WEECHAT_RC_OK;
+        }
+        if (slack_ws_parse_url(ws->workspace->ws_url, host, sizeof(host),
+                               path, sizeof(path), &port) != 0)
+        {
+            close(sock);
+            ws->fd = -1;
+            return WEECHAT_RC_OK;
+        }
+        use_tls = (strncmp(ws->workspace->ws_url, "wss://", 6) == 0);
+        ws->use_tls = use_tls;
+
+        if (use_tls)
+        {
             if (!g_ssl_ctx)
             {
-                SLACK_WS_PRINTF(ws->workspace, "%sweeslack: OpenSSL context failed",
+                g_ssl_ctx = SSL_CTX_new(TLS_client_method());
+                if (!g_ssl_ctx)
+                {
+                    SLACK_WS_PRINTF(ws->workspace, "%sweeslack: OpenSSL context failed",
+                                    weechat_prefix("error"));
+                    close(sock);
+                    ws->fd = -1;
+                    slack_ws_reconnect(ws);
+                    return WEECHAT_RC_OK;
+                }
+                SSL_CTX_set_default_verify_paths(g_ssl_ctx);
+                SSL_CTX_set_verify(g_ssl_ctx, SSL_VERIFY_PEER, NULL);
+            }
+
+            ws->ssl = SSL_new(g_ssl_ctx);
+            if (!ws->ssl)
+            {
+                SLACK_WS_PRINTF(ws->workspace, "%sweeslack: OpenSSL SSL_new failed",
                                 weechat_prefix("error"));
                 close(sock);
                 ws->fd = -1;
                 slack_ws_reconnect(ws);
                 return WEECHAT_RC_OK;
             }
-            SSL_CTX_set_default_verify_paths(g_ssl_ctx);
-            SSL_CTX_set_verify(g_ssl_ctx, SSL_VERIFY_PEER, NULL);
+
+            SSL_set_fd(ws->ssl, sock);
+            SSL_set_connect_state(ws->ssl);
+
+            /* SNI + hostname verification for Slack hosts */
+            {
+                char verify_host[256];
+                size_t vlen = strlen(host);
+                /* strip brackets for verification */
+                if (vlen >= 2 && host[0] == '[' && host[vlen - 1] == ']')
+                {
+                    if (vlen - 2 < sizeof(verify_host))
+                    {
+                        memcpy(verify_host, host + 1, vlen - 2);
+                        verify_host[vlen - 2] = '\0';
+                    }
+                    else
+                    {
+                        snprintf(verify_host, sizeof(verify_host), "%s", host);
+                    }
+                }
+                else
+                {
+                    snprintf(verify_host, sizeof(verify_host), "%s", host);
+                }
+                SSL_set_tlsext_host_name(ws->ssl, verify_host);
+                SSL_set1_host(ws->ssl, verify_host);
+                {
+                    X509_VERIFY_PARAM *pm = SSL_get0_param(ws->ssl);
+                    if (pm)
+                        X509_VERIFY_PARAM_set1_host(pm, verify_host, 0);
+                }
+            }
+            ws->tls_handshake_done = 0;
         }
-
-        ws->ssl = SSL_new(g_ssl_ctx);
-        if (!ws->ssl)
+        else
         {
-            SLACK_WS_PRINTF(ws->workspace, "%sweeslack: OpenSSL SSL_new failed",
-                            weechat_prefix("error"));
-            close(sock);
-            ws->fd = -1;
-            slack_ws_reconnect(ws);
-            return WEECHAT_RC_OK;
-        }
-
-        SSL_set_fd(ws->ssl, sock);
-        SSL_set_connect_state(ws->ssl);
-
-        /* SNI is required for Slack hosts */
-        if (ws->workspace->ws_url &&
-            slack_ws_parse_url(ws->workspace->ws_url, host, sizeof(host),
-                               path, sizeof(path), &port) == 0)
-        {
-            SSL_set_tlsext_host_name(ws->ssl, host);
+            ws->ssl = NULL;
+            ws->tls_handshake_done = 1;
         }
 
         ws->connected = 1;
-        ws->tls_handshake_done = 0;
         ws->handshake_done = 0;
         free(ws->recv_buffer);
         ws->recv_buffer = NULL;
         ws->recv_buffer_len = 0;
+        free(ws->frag_buffer);
+        ws->frag_buffer = NULL;
+        ws->frag_len = 0;
+        ws->frag_in_progress = 0;
 
         ws->hook_fd = weechat_hook_fd(sock, 1, 1, 0,
                                        &slack_ws_read_cb, ws, NULL);
@@ -644,26 +1031,52 @@ slack_ws_connect_cb(const void *pointer, void *data,
             ws->ping_interval, 0, 0,
             &slack_ws_ping_cb, ws, NULL);
 
-        SLACK_WS_PRINTF(ws->workspace, "%sweeslack: TCP connected to %s, starting TLS...",
-                        weechat_prefix("network"), ws->workspace->name);
-
-        /* Kick TLS if it can progress immediately */
+        if (use_tls)
         {
-            int rc = SSL_do_handshake(ws->ssl);
-            if (rc == 1)
+            SLACK_WS_PRINTF(ws->workspace, "%sweeslack: TCP connected to %s, starting TLS...",
+                            weechat_prefix("network"),
+                            ws->workspace ? ws->workspace->name : "?");
+
+            /* Kick TLS if it can progress immediately */
             {
-                ws->tls_handshake_done = 1;
-                SLACK_WS_PRINTF(ws->workspace, "%sweeslack: TLS handshake complete for %s",
-                                weechat_prefix("network"), ws->workspace->name);
-                slack_ws_send_handshake(ws);
+                int rc = SSL_do_handshake(ws->ssl);
+                if (rc == 1)
+                {
+                    long vr = SSL_get_verify_result(ws->ssl);
+                    if (vr != X509_V_OK)
+                    {
+                        SLACK_WS_PRINTF(ws->workspace,
+                                        "%sweeslack: TLS certificate verify failed: %s",
+                                        weechat_prefix("error"),
+                                        X509_verify_cert_error_string(vr));
+                        ws->connected = 0;
+                        slack_ws_reconnect(ws);
+                    }
+                    else
+                    {
+                        ws->tls_handshake_done = 1;
+                        SLACK_WS_PRINTF(ws->workspace, "%sweeslack: TLS handshake complete for %s",
+                                        weechat_prefix("network"),
+                                        ws->workspace ? ws->workspace->name : "?");
+                        slack_ws_send_handshake(ws);
+                    }
+                }
             }
+        }
+        else
+        {
+            SLACK_WS_PRINTF(ws->workspace, "%sweeslack: TCP connected to %s, sending handshake...",
+                            weechat_prefix("network"),
+                            ws->workspace ? ws->workspace->name : "?");
+            slack_ws_send_handshake(ws);
         }
     }
     else
     {
         SLACK_WS_PRINTF(ws->workspace, "%sweeslack: failed to connect to %s: %s",
                         weechat_prefix("error"),
-                        ws->workspace->name, error ? error : "unknown");
+                        (ws->workspace && ws->workspace->name) ? ws->workspace->name : "?",
+                        error ? error : "unknown");
         slack_ws_reconnect(ws);
     }
 
@@ -678,7 +1091,9 @@ slack_ws_connect(struct t_slack_ws *ws, const char *url)
     int port;
     const char *proxy;
 
-    if (!ws || !url || ws->connecting)
+    if (!ws || !url || !ws->workspace)
+        return WEECHAT_RC_ERROR;
+    if (ws->connecting || ws->hook_reconnect)
         return WEECHAT_RC_ERROR;
 
     if (ws->connected)
@@ -686,8 +1101,8 @@ slack_ws_connect(struct t_slack_ws *ws, const char *url)
 
     if (slack_ws_parse_url(url, host, sizeof(host), path, sizeof(path), &port) != 0)
     {
-        SLACK_WS_PRINTF(ws->workspace, "%sweeslack: invalid websocket URL: %s",
-                        weechat_prefix("error"), url);
+        SLACK_WS_PRINTF(ws->workspace, "%sweeslack: invalid websocket URL",
+                        weechat_prefix("error"));
         return WEECHAT_RC_ERROR;
     }
 
@@ -760,6 +1175,10 @@ slack_ws_disconnect(struct t_slack_ws *ws)
     free(ws->recv_buffer);
     ws->recv_buffer = NULL;
     ws->recv_buffer_len = 0;
+    free(ws->frag_buffer);
+    ws->frag_buffer = NULL;
+    ws->frag_len = 0;
+    ws->frag_in_progress = 0;
 
     return WEECHAT_RC_OK;
 }
@@ -785,14 +1204,16 @@ slack_ws_send(struct t_slack_ws *ws, struct json_object *msg)
 void
 slack_ws_reconnect(struct t_slack_ws *ws)
 {
-    if (!ws || ws->connecting || ws->hook_reconnect)
+    if (!ws || !ws->workspace || ws->hook_reconnect)
         return;
-
+    /* If a connect is in flight, tear it down first so we never orphan a
+     * socket while scheduling a fresh rtm.connect. */
     slack_ws_disconnect(ws);
 
     SLACK_WS_PRINTF(ws->workspace, "%sweeslack: reconnecting to %s in %ds...",
                     weechat_prefix("network"),
-                    ws->workspace->name, ws->reconnect_delay);
+                    ws->workspace->name ? ws->workspace->name : "?",
+                    ws->reconnect_delay);
 
     ws->hook_reconnect = weechat_hook_timer(
         ws->reconnect_delay * 1000, 0, 1,

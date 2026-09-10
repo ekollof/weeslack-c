@@ -13,6 +13,7 @@ struct t_slack_ws
     int fd;
     int connected;
     int connecting;
+    int use_tls;
     int tls_handshake_done;
     int handshake_done;
     int ping_interval;
@@ -23,6 +24,10 @@ struct t_slack_ws
     struct t_hook *hook_reconnect;
     char *recv_buffer;
     size_t recv_buffer_len;
+    /* Fragmented message reassembly (RFC6455 FIN==0 / opcode 0x0). */
+    char *frag_buffer;
+    size_t frag_len;
+    int frag_in_progress;
     SSL *ssl;
     SSL_CTX *ssl_ctx;
     struct t_slack_ws *next;
