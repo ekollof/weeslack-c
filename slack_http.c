@@ -29,15 +29,16 @@ struct t_slack_http_request *slack_http_requests = NULL;
 enum
 {
     SLACK_HTTP_MAX_TRIES         = 3,
+    SLACK_HTTP_MAX_RATE_HITS     = 20,
     /*
-     * Cap concurrent Web API calls. Bootstrap + history at 4 was still
-     * enough to earn Retry-After 60s on conversations.history. Binary
-     * transfers share the multi but do not count as g_inflight API.
+     * Cap concurrent libcurl multi handles total (API + binary + OAuth).
+     * Binary transfers share the multi but do not count as g_inflight API.
      */
-    SLACK_HTTP_MAX_CONCURRENT    = 2,
+    SLACK_HTTP_MAX_CONCURRENT    = 4,
     SLACK_HTTP_TICK_MS           = 100,
     SLACK_HTTP_RETRY_DEFAULT_SEC = 8,
     SLACK_HTTP_RETRY_MAX_SEC     = 90,
+    SLACK_HTTP_COOLDOWN_MAX_SEC  = 300,
     SLACK_HTTP_API_RESP_INIT     = 4096,
     SLACK_HTTP_API_RESP_MAX      = 16 * 1024 * 1024,
     SLACK_HTTP_API_HDRS_INIT     = 1024,
@@ -48,9 +49,12 @@ enum
 
 static_assert(SLACK_HTTP_MAX_CONCURRENT >= 1, "need at least one concurrent slot");
 static_assert(SLACK_HTTP_MAX_TRIES >= 1, "need at least one try");
+static_assert(SLACK_HTTP_MAX_RATE_HITS >= 1, "need at least one rate retry");
 static_assert(SLACK_HTTP_RETRY_DEFAULT_SEC >= 1, "default Retry-After must be positive");
 static_assert(SLACK_HTTP_RETRY_MAX_SEC >= SLACK_HTTP_RETRY_DEFAULT_SEC,
               "max Retry-After must cover default");
+static_assert(SLACK_HTTP_COOLDOWN_MAX_SEC >= SLACK_HTTP_RETRY_MAX_SEC,
+              "cooldown cap must cover retry cap");
 static_assert(SLACK_HTTP_API_RESP_MAX >= SLACK_HTTP_API_RESP_INIT,
               "API body cap must cover initial allocation");
 static_assert(SLACK_HTTP_TIMEOUT_FALLBACK_MS >= 5000,
@@ -158,8 +162,8 @@ slack_http_encode_query_string(struct json_object *params)
         {
             free(encoded_key);
             free(encoded_val);
-            json_object_iter_next(&it);
-            continue;
+            free(result);
+            return NULL;
         }
 
         key_len = strlen(encoded_key);
@@ -224,8 +228,8 @@ slack_http_set_cooldown(int seconds)
 
     if (seconds < 1)
         seconds = 1;
-    if (seconds > SLACK_HTTP_RETRY_MAX_SEC)
-        seconds = SLACK_HTTP_RETRY_MAX_SEC;
+    if (seconds > SLACK_HTTP_COOLDOWN_MAX_SEC)
+        seconds = SLACK_HTTP_COOLDOWN_MAX_SEC;
     until = time(NULL) + seconds;
     if (until > g_cooldown_until)
         g_cooldown_until = until;
@@ -247,11 +251,28 @@ slack_http_reg_add(struct t_slack_http_request *req)
     if (slack_http_requests)
         slack_http_requests->reg_prev = req;
     slack_http_requests = req;
+    req->reg_linked = 1;
 }
 
 static void
 slack_http_reg_del(struct t_slack_http_request *req)
 {
+    struct t_slack_http_request *r;
+
+    if (!req || !req->reg_linked)
+        return;
+    /* Verify membership before unlinking (safe against double-remove). */
+    for (r = slack_http_requests; r; r = r->reg_next)
+    {
+        if (r == req)
+            break;
+    }
+    if (!r)
+    {
+        req->reg_next = req->reg_prev = NULL;
+        req->reg_linked = 0;
+        return;
+    }
     if (req->reg_prev)
         req->reg_prev->reg_next = req->reg_next;
     else
@@ -259,6 +280,7 @@ slack_http_reg_del(struct t_slack_http_request *req)
     if (req->reg_next)
         req->reg_next->reg_prev = req->reg_prev;
     req->reg_next = req->reg_prev = NULL;
+    req->reg_linked = 0;
 }
 
 /* ---- wait queues ---- */
@@ -266,7 +288,8 @@ slack_http_reg_del(struct t_slack_http_request *req)
 static void
 slack_http_q_append(struct t_slack_http_request **head,
                     struct t_slack_http_request **tail,
-                    struct t_slack_http_request *req)
+                    struct t_slack_http_request *req,
+                    int lane)
 {
     req->q_next = NULL;
     req->q_prev = *tail;
@@ -275,6 +298,7 @@ slack_http_q_append(struct t_slack_http_request **head,
     else
         *head = req;
     *tail = req;
+    req->q_linked = lane;
 }
 
 static void
@@ -282,15 +306,18 @@ slack_http_q_unlink(struct t_slack_http_request **head,
                     struct t_slack_http_request **tail,
                     struct t_slack_http_request *req)
 {
+    if (!req->q_linked)
+        return;
     if (req->q_prev)
         req->q_prev->q_next = req->q_next;
-    else
+    else if (*head == req)
         *head = req->q_next;
     if (req->q_next)
         req->q_next->q_prev = req->q_prev;
-    else
+    else if (*tail == req)
         *tail = req->q_prev;
     req->q_next = req->q_prev = NULL;
+    req->q_linked = 0;
 }
 
 static struct t_slack_http_request *
@@ -321,6 +348,7 @@ slack_http_get_proxy_url(void)
     char proxy_url[512];
     char key[128];
     const char *scheme = "http";
+    int rc;
 
     opt = weechat_config_get("weechat.network.proxy_curl");
     if (!opt)
@@ -328,18 +356,28 @@ slack_http_get_proxy_url(void)
     name = weechat_config_string(opt);
     if (!name || !name[0])
         return NULL;
+    if (strlen(name) > 64)
+        return NULL; /* fail closed: avoid truncated key → wrong proxy */
 
-    snprintf(key, sizeof(key), "weechat.proxy.%s.address", name);
+    rc = snprintf(key, sizeof(key), "weechat.proxy.%s.address", name);
+    if (rc < 0 || (size_t)rc >= sizeof(key))
+        return NULL;
     opt = weechat_config_get(key);
     address = opt ? weechat_config_string(opt) : NULL;
     if (!address || !address[0])
         return NULL;
+    if (strchr(address, '\r') || strchr(address, '\n'))
+        return NULL;
 
-    snprintf(key, sizeof(key), "weechat.proxy.%s.port", name);
+    rc = snprintf(key, sizeof(key), "weechat.proxy.%s.port", name);
+    if (rc < 0 || (size_t)rc >= sizeof(key))
+        return NULL;
     opt = weechat_config_get(key);
     port = opt ? weechat_config_integer(opt) : 0;
 
-    snprintf(key, sizeof(key), "weechat.proxy.%s.type", name);
+    rc = snprintf(key, sizeof(key), "weechat.proxy.%s.type", name);
+    if (rc < 0 || (size_t)rc >= sizeof(key))
+        return NULL;
     opt = weechat_config_get(key);
     type = opt ? weechat_config_string(opt) : NULL;
     if (type && type[0])
@@ -352,26 +390,36 @@ slack_http_get_proxy_url(void)
             scheme = "http";
     }
 
-    snprintf(key, sizeof(key), "weechat.proxy.%s.username", name);
+    rc = snprintf(key, sizeof(key), "weechat.proxy.%s.username", name);
+    if (rc < 0 || (size_t)rc >= sizeof(key))
+        return NULL;
     opt = weechat_config_get(key);
     username = opt ? weechat_config_string(opt) : NULL;
 
-    snprintf(key, sizeof(key), "weechat.proxy.%s.password", name);
+    rc = snprintf(key, sizeof(key), "weechat.proxy.%s.password", name);
+    if (rc < 0 || (size_t)rc >= sizeof(key))
+        return NULL;
     opt = weechat_config_get(key);
     password = opt ? weechat_config_string(opt) : NULL;
 
     if (username && username[0])
     {
+        if (strchr(username, '@') || strchr(username, '/') ||
+            (password && (strchr(password, '@') || strchr(password, '/'))))
+            return NULL;
         if (password && password[0])
-            snprintf(proxy_url, sizeof(proxy_url), "%s://%s:%s@%s:%d",
-                     scheme, username, password, address, port > 0 ? port : 1080);
+            rc = snprintf(proxy_url, sizeof(proxy_url), "%s://%s:%s@%s:%d",
+                          scheme, username, password, address,
+                          port > 0 ? port : 1080);
         else
-            snprintf(proxy_url, sizeof(proxy_url), "%s://%s@%s:%d",
-                     scheme, username, address, port > 0 ? port : 1080);
+            rc = snprintf(proxy_url, sizeof(proxy_url), "%s://%s@%s:%d",
+                          scheme, username, address, port > 0 ? port : 1080);
     }
     else
-        snprintf(proxy_url, sizeof(proxy_url), "%s://%s:%d",
-                 scheme, address, port > 0 ? port : 1080);
+        rc = snprintf(proxy_url, sizeof(proxy_url), "%s://%s:%d",
+                      scheme, address, port > 0 ? port : 1080);
+    if (rc < 0 || (size_t)rc >= sizeof(proxy_url))
+        return NULL;
 
     return strdup(proxy_url);
 }
@@ -393,8 +441,17 @@ slack_http_start_request(struct t_slack_http_request *request)
 
     if (!request->workspace->token || !request->workspace->token[0])
     {
+        /* Detach before callback: callback may call requests_cancel. */
+        slack_http_reg_del(request);
         if (request->callback)
-            request->callback(request->workspace, -1, NULL, request->user_data);
+        {
+            void (*cb)(struct t_weeslack_workspace *, int, const char *,
+                       void *) = request->callback;
+            struct t_weeslack_workspace *ws = request->workspace;
+            void *ud = request->user_data;
+            request->callback = NULL;
+            cb(ws, -1, NULL, ud);
+        }
         slack_http_request_free(request);
         return;
     }
@@ -406,16 +463,18 @@ slack_http_start_request(struct t_slack_http_request *request)
 
     if (!slack_http_api_curl_start(request))
     {
+        /* Transient multi-full: requeue without burning a try. */
         request->in_flight = 0;
         if (g_inflight > 0)
             g_inflight--;
-        SLACK_WS_PRINTF(request->workspace,
-                        "%sweeslack: libcurl start failed for %s",
-                        weechat_prefix("error"),
-                        request->method ? request->method : "?");
-        if (request->callback)
-            request->callback(request->workspace, -1, NULL, request->user_data);
-        slack_http_request_free(request);
+        request->tries--;
+        if (request->tries < 0)
+            request->tries = 0;
+        request->retry_not_before = time(NULL) + 1;
+        if (request->flags & SLACK_HTTP_SLOW)
+            slack_http_q_append(&g_slow_head, &g_slow_tail, request, 2);
+        else
+            slack_http_q_append(&g_fast_head, &g_fast_tail, request, 1);
     }
 }
 
@@ -424,6 +483,45 @@ slack_http_queue_pump(void)
 {
     time_t now = time(NULL);
     struct t_slack_http_request *req;
+
+    /* Drop MARK jobs even under cooldown (never burst after cooldown). */
+    {
+        struct t_slack_http_request *r = g_fast_head, *nx;
+        while (r)
+        {
+            nx = r->q_next;
+            if ((r->flags & SLACK_HTTP_MARK) && now < g_cooldown_until)
+            {
+                if (r->callback)
+                {
+                    /* Detach first: callback may cancel/free. */
+                    slack_http_reg_del(r);
+                    slack_http_q_unlink(&g_fast_head, &g_fast_tail, r);
+                    {
+                        void (*cb)(struct t_weeslack_workspace *, int,
+                                   const char *, void *) = r->callback;
+                        struct t_weeslack_workspace *ws = r->workspace;
+                        void *ud = r->user_data;
+                        void (*ff)(void *) = r->free_user_data;
+                        r->callback = NULL;
+                        cb(ws, -1, NULL, ud);
+                        if (ff)
+                            ff(ud);
+                        free(r->id);
+                        free(r->url);
+                        free(r->method);
+                        free(r->postfields);
+                        free(r);
+                    }
+                }
+                else
+                {
+                    slack_http_request_free(r);
+                }
+            }
+            r = nx;
+        }
+    }
 
     if (now < g_cooldown_until)
         return;
@@ -445,7 +543,7 @@ slack_http_queue_pump(void)
             req = slack_http_q_pop_ready(&g_slow_head, &g_slow_tail);
             if (req)
             {
-                slack_http_q_append(&g_fast_head, &g_fast_tail, req);
+                slack_http_q_append(&g_fast_head, &g_fast_tail, req, 1);
                 g_slow_last_promote = now;
             }
         }
@@ -454,6 +552,7 @@ slack_http_queue_pump(void)
     /*
      * Drain fast queue. Cap concurrent API work lower when the slow lane is
      * backed up so history/members are not competing with a full multi budget.
+     * Reserve one multi slot for API when binaries are active.
      */
     {
         int max_conc = SLACK_HTTP_MAX_CONCURRENT;
@@ -468,14 +567,6 @@ slack_http_queue_pump(void)
             req = slack_http_q_pop_ready(&g_fast_head, &g_fast_tail);
             if (!req)
                 break;
-
-            if ((req->flags & SLACK_HTTP_MARK) && now < g_cooldown_until)
-            {
-                if (req->callback)
-                    req->callback(req->workspace, -1, NULL, req->user_data);
-                slack_http_request_free(req);
-                continue;
-            }
 
             slack_http_start_request(req);
         }
@@ -506,6 +597,7 @@ slack_http_queue_status(char *buf, size_t buflen)
 {
     time_t now;
     int cool_left;
+    int rc;
 
     if (!buf || buflen == 0)
         return buf;
@@ -513,13 +605,18 @@ slack_http_queue_status(char *buf, size_t buflen)
     now = time(NULL);
     cool_left = (g_cooldown_until > now) ? (int)(g_cooldown_until - now) : 0;
 
-    snprintf(buf, buflen,
-             "api_inflight=%d multi=%d/%d fast_q=%d slow_q=%d cooldown=%ds",
-             g_inflight,
-             slack_http_multi_xfer_count(), SLACK_HTTP_MAX_CONCURRENT,
-             slack_http_q_count(g_fast_head),
-             slack_http_q_count(g_slow_head),
-             cool_left);
+    rc = snprintf(buf, buflen,
+                  "api_inflight=%d multi=%d/%d fast_q=%d slow_q=%d cooldown=%ds",
+                  g_inflight,
+                  slack_http_multi_xfer_count(), SLACK_HTTP_MAX_CONCURRENT,
+                  slack_http_q_count(g_fast_head),
+                  slack_http_q_count(g_slow_head),
+                  cool_left);
+    if (rc < 0 || (size_t)rc >= buflen)
+    {
+        if (buflen > 0)
+            buf[buflen - 1] = '\0';
+    }
     return buf;
 }
 
@@ -586,6 +683,9 @@ slack_http_find_retry_after(const char *headers)
     for (p = headers; *p; p++)
     {
         size_t i;
+        size_t rem = strlen(p);
+        if (rem < nlen)
+            break;
         for (i = 0; i < nlen; i++)
         {
             char a = p[i];
@@ -614,14 +714,15 @@ slack_http_retry_after_from_headers(const char *headers)
 
     p = slack_http_find_retry_after(headers);
     if (!p)
-        p = headers;
+        return SLACK_HTTP_RETRY_DEFAULT_SEC;
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':')
         p++;
     sec = atoi(p);
     if (sec > 0)
     {
-        if (sec > SLACK_HTTP_RETRY_MAX_SEC)
-            sec = SLACK_HTTP_RETRY_MAX_SEC;
+        /* Honor server Retry-After up to cooldown cap (not retry cap). */
+        if (sec > SLACK_HTTP_COOLDOWN_MAX_SEC)
+            sec = SLACK_HTTP_COOLDOWN_MAX_SEC;
         return sec;
     }
     return SLACK_HTTP_RETRY_DEFAULT_SEC;
@@ -630,28 +731,34 @@ slack_http_retry_after_from_headers(const char *headers)
 static int
 slack_http_requeue(struct t_slack_http_request *request, int delay_sec)
 {
+    int capped = delay_sec;
     if (!request || request->tries >= request->max_tries)
         return 0;
 
     request->in_flight = 0;
     request->hook = NULL;
-    request->retry_not_before = time(NULL) + (delay_sec > 0 ? delay_sec : 1);
+    if (capped > SLACK_HTTP_RETRY_MAX_SEC)
+        capped = SLACK_HTTP_RETRY_MAX_SEC;
+    request->retry_not_before = time(NULL) + (capped > 0 ? capped : 1);
 
     if (request->flags & SLACK_HTTP_SLOW)
-        slack_http_q_append(&g_slow_head, &g_slow_tail, request);
+        slack_http_q_append(&g_slow_head, &g_slow_tail, request, 2);
     else
-        slack_http_q_append(&g_fast_head, &g_fast_tail, request);
+        slack_http_q_append(&g_fast_head, &g_fast_tail, request, 1);
 
     return 1;
 }
 
-/* Rate-limit requeue: do not burn max_tries (Slack often needs many waits). */
+/* Rate-limit requeue: bounded retries so persistent 429s cannot grow forever. */
 static int
 slack_http_requeue_ratelimited(struct t_slack_http_request *request,
                                 int delay_sec)
 {
     if (!request)
         return 0;
+    if (request->rate_hits >= SLACK_HTTP_MAX_RATE_HITS)
+        return 0;
+    request->rate_hits++;
 
     /* Undo the try consumed by the 429 response so cooldowns can settle. */
     if (request->tries > 0)
@@ -661,15 +768,16 @@ slack_http_requeue_ratelimited(struct t_slack_http_request *request,
     request->hook = NULL;
     if (delay_sec < 5)
         delay_sec = 5;
-    /* Add a little jitter headroom beyond Retry-After. */
-    if (delay_sec < 90)
-        delay_sec += 2;
+    /* Add the same 2s headroom used for the global cooldown. */
+    delay_sec += 2;
+    if (delay_sec > SLACK_HTTP_COOLDOWN_MAX_SEC)
+        delay_sec = SLACK_HTTP_COOLDOWN_MAX_SEC;
     request->retry_not_before = time(NULL) + delay_sec;
 
     if (request->flags & SLACK_HTTP_SLOW)
-        slack_http_q_append(&g_slow_head, &g_slow_tail, request);
+        slack_http_q_append(&g_slow_head, &g_slow_tail, request, 2);
     else
-        slack_http_q_append(&g_fast_head, &g_fast_tail, request);
+        slack_http_q_append(&g_fast_head, &g_fast_tail, request, 1);
 
     return 1;
 }
@@ -681,9 +789,9 @@ slack_http_enqueue(struct t_slack_http_request *request)
         return;
 
     if (request->flags & SLACK_HTTP_SLOW)
-        slack_http_q_append(&g_slow_head, &g_slow_tail, request);
+        slack_http_q_append(&g_slow_head, &g_slow_tail, request, 2);
     else
-        slack_http_q_append(&g_fast_head, &g_fast_tail, request);
+        slack_http_q_append(&g_fast_head, &g_fast_tail, request, 1);
 
     slack_http_queue_pump();
 }
@@ -701,8 +809,12 @@ slack_http_request_new_flags(struct t_weeslack_workspace *workspace,
     struct t_slack_http_request *request;
     char base_url[512];
     char *form_body = NULL;
+    int rc;
 
-    if (!workspace || !workspace->token || !method)
+    if (!workspace || !workspace->token || !method || !method[0])
+        return NULL;
+    if (strchr(method, '/') || strchr(method, ' ') || strchr(method, '\r') ||
+        strchr(method, '\n'))
         return NULL;
 
     if ((flags & SLACK_HTTP_MARK) && slack_http_on_cooldown())
@@ -713,18 +825,42 @@ slack_http_request_new_flags(struct t_weeslack_workspace *workspace,
         return NULL;
 
     request->method = strdup(method);
-    snprintf(base_url, sizeof(base_url), "https://slack.com/api/%s", method);
+    if (!request->method)
+    {
+        free(request);
+        return NULL;
+    }
+    rc = snprintf(base_url, sizeof(base_url), "https://slack.com/api/%s", method);
+    if (rc < 0 || (size_t)rc >= sizeof(base_url))
+    {
+        slack_http_request_free(request);
+        return NULL;
+    }
     request->url = strdup(base_url);
+    if (!request->url)
+    {
+        slack_http_request_free(request);
+        return NULL;
+    }
     request->flags = flags;
     request->max_tries = SLACK_HTTP_MAX_TRIES;
     request->tries = 0;
+    request->rate_hits = 0;
     request->retry_not_before = 0;
     request->workspace = workspace;
     request->callback = callback;
     request->user_data = user_data;
+    request->free_user_data = NULL;
 
     if (params)
+    {
         form_body = slack_http_encode_query_string(params);
+        if (!form_body)
+        {
+            slack_http_request_free(request);
+            return NULL;
+        }
+    }
     if (form_body && form_body[0])
     {
         request->postfields = form_body;
@@ -733,14 +869,9 @@ slack_http_request_new_flags(struct t_weeslack_workspace *workspace,
     else
         free(form_body);
 
+    /* id is best-effort diagnostics only */
     request->id = weechat_string_eval_expression(
         "${info:irc_plugin_date_time}.${info:pid}", NULL, NULL, NULL);
-
-    if (!request->url || !request->method)
-    {
-        slack_http_request_free(request);
-        return NULL;
-    }
 
     slack_http_reg_add(request);
     slack_http_enqueue(request);
@@ -763,45 +894,16 @@ slack_http_request_new(struct t_weeslack_workspace *workspace,
 void
 slack_http_request_free(struct t_slack_http_request *request)
 {
+    void (*ff)(void *);
+
     if (!request)
         return;
 
-    /* unlink from wait queues if present */
-    if (request->q_next || request->q_prev ||
-        request == g_fast_head || request == g_slow_head)
-    {
-        /* may be on either queue; unlink both safely */
-        if (request == g_fast_head || (request->q_prev || request->q_next))
-        {
-            /* try fast then slow */
-            if (request == g_fast_head || request == g_fast_tail ||
-                (request->q_prev && (request->q_prev->q_next == request)) ||
-                (request->q_next && (request->q_next->q_prev == request)))
-            {
-                /* Determine which list: scan */
-            }
-        }
-        if (g_fast_head || g_slow_head)
-        {
-            struct t_slack_http_request *r;
-            for (r = g_fast_head; r; r = r->q_next)
-            {
-                if (r == request)
-                {
-                    slack_http_q_unlink(&g_fast_head, &g_fast_tail, request);
-                    break;
-                }
-            }
-            for (r = g_slow_head; r; r = r->q_next)
-            {
-                if (r == request)
-                {
-                    slack_http_q_unlink(&g_slow_head, &g_slow_tail, request);
-                    break;
-                }
-            }
-        }
-    }
+    /* unlink from wait queues if present (O(1) via lane tag) */
+    if (request->q_linked == 1)
+        slack_http_q_unlink(&g_fast_head, &g_fast_tail, request);
+    else if (request->q_linked == 2)
+        slack_http_q_unlink(&g_slow_head, &g_slow_tail, request);
 
     slack_http_reg_del(request);
 
@@ -818,11 +920,29 @@ slack_http_request_free(struct t_slack_http_request *request)
         g_inflight--;
     request->in_flight = 0;
 
+    ff = request->free_user_data;
+    request->free_user_data = NULL;
+    request->callback = NULL;
+
     free(request->id);
     free(request->url);
     free(request->method);
     free(request->postfields);
+    if (ff && request->user_data)
+    {
+        void *ud = request->user_data;
+        request->user_data = NULL;
+        ff(ud);
+    }
     free(request);
+}
+
+void
+slack_http_request_set_free(struct t_slack_http_request *request,
+                            void (*free_fn)(void *))
+{
+    if (request)
+        request->free_user_data = free_fn;
 }
 
 void
@@ -830,11 +950,14 @@ slack_http_requests_cancel(struct t_weeslack_workspace *workspace)
 {
     struct t_slack_http_request *request, *next;
 
+    /* Cancel binary/body transfers for this workspace first (no callbacks). */
+    slack_http_curl_cancel_workspace(workspace);
+
     request = slack_http_requests;
     while (request)
     {
         next = request->reg_next;
-        if (request->workspace == workspace)
+        if (!workspace || request->workspace == workspace)
             slack_http_request_free(request);
         request = next;
     }
@@ -874,6 +997,8 @@ struct t_slack_curl_xfer
     t_slack_curl_done_cb callback;
     t_slack_curl_body_cb body_cb;
     void *user_data;
+    void (*free_user_data)(void *user_data);
+    struct t_weeslack_workspace *workspace; /* owner for cancel; may be NULL */
     /* SLACK_CURL_API / BODY */
     struct t_slack_http_request *api_req;
     char *resp_body;
@@ -907,6 +1032,8 @@ slack_http_curl_apply_proxy_easy(CURL *easy)
 static void
 slack_http_curl_xfer_free(struct t_slack_curl_xfer *x)
 {
+    void (*ff)(void *);
+
     if (!x)
         return;
     if (x->fp)
@@ -916,6 +1043,11 @@ slack_http_curl_xfer_free(struct t_slack_curl_xfer *x)
     }
     if (x->easy)
     {
+        struct curl_slist *hdr = NULL;
+        /* Best-effort: free PRIVATE slist owned by this easy handle. */
+        curl_easy_getinfo(x->easy, CURLINFO_PRIVATE, &hdr);
+        if (hdr)
+            curl_slist_free_all(hdr);
         if (g_curl_multi)
             curl_multi_remove_handle(g_curl_multi, x->easy);
         curl_easy_cleanup(x->easy);
@@ -928,6 +1060,14 @@ slack_http_curl_xfer_free(struct t_slack_curl_xfer *x)
     free(x->cookie);
     free(x->resp_body);
     free(x->resp_hdrs);
+    ff = x->free_user_data;
+    x->free_user_data = NULL;
+    if (ff && x->user_data)
+    {
+        void *ud = x->user_data;
+        x->user_data = NULL;
+        ff(ud);
+    }
     free(x);
 }
 
@@ -989,7 +1129,7 @@ slack_http_curl_check_done(void)
 
         {
             struct curl_slist *hdr = NULL;
-            curl_easy_getinfo(found->easy, CURLINFO_PRIVATE, (char **)&hdr);
+            curl_easy_getinfo(found->easy, CURLINFO_PRIVATE, &hdr);
             if (hdr)
                 curl_slist_free_all(hdr);
             curl_easy_setopt(found->easy, CURLOPT_PRIVATE, NULL);
@@ -1025,8 +1165,11 @@ slack_http_curl_check_done(void)
             if (g_inflight > 0)
                 g_inflight--;
 
-            limited = (http_code == 429) ||
-                      (body && body[0] && slack_http_body_is_ratelimited(body));
+            /* Only sniff for ratelimited on 429 to avoid double JSON parse. */
+            limited = (http_code == 429);
+            if (!limited && http_code != 200 && body && body[0] &&
+                strstr(body, "ratelimited"))
+                limited = slack_http_body_is_ratelimited(body);
 
             if (msg->data.result != CURLE_OK)
             {
@@ -1045,8 +1188,17 @@ slack_http_curl_check_done(void)
                     slack_http_curl_xfer_free(found);
                     continue;
                 }
+                /* Detach before callback: callback may cancel/free. */
+                slack_http_reg_del(req);
                 if (req->callback)
-                    req->callback(req->workspace, -1, NULL, req->user_data);
+                {
+                    void (*cb)(struct t_weeslack_workspace *, int,
+                               const char *, void *) = req->callback;
+                    struct t_weeslack_workspace *ws = req->workspace;
+                    void *ud = req->user_data;
+                    req->callback = NULL;
+                    cb(ws, -1, NULL, ud);
+                }
                 free(body);
                 free(hdrs);
                 slack_http_request_free(req);
@@ -1061,9 +1213,16 @@ slack_http_curl_check_done(void)
                 slack_http_set_cooldown(delay_sec);
                 if (req->flags & SLACK_HTTP_MARK)
                 {
+                    slack_http_reg_del(req);
                     if (req->callback)
-                        req->callback(req->workspace, -1, NULL,
-                                      req->user_data);
+                    {
+                        void (*cb)(struct t_weeslack_workspace *, int,
+                                   const char *, void *) = req->callback;
+                        struct t_weeslack_workspace *ws = req->workspace;
+                        void *ud = req->user_data;
+                        req->callback = NULL;
+                        cb(ws, -1, NULL, ud);
+                    }
                     free(body);
                     free(hdrs);
                     slack_http_request_free(req);
@@ -1090,10 +1249,16 @@ slack_http_curl_check_done(void)
                                 "%sweeslack: rate limited on %s — giving up",
                                 weechat_prefix("error"),
                                 req->method ? req->method : "?");
+                slack_http_reg_del(req);
                 if (req->callback)
-                    req->callback(req->workspace, 0,
-                                  body && body[0] ? body : NULL,
-                                  req->user_data);
+                {
+                    void (*cb)(struct t_weeslack_workspace *, int,
+                               const char *, void *) = req->callback;
+                    struct t_weeslack_workspace *ws = req->workspace;
+                    void *ud = req->user_data;
+                    req->callback = NULL;
+                    cb(ws, 0, body && body[0] ? body : NULL, ud);
+                }
                 free(body);
                 free(hdrs);
                 slack_http_request_free(req);
@@ -1112,8 +1277,16 @@ slack_http_curl_check_done(void)
                     slack_http_curl_xfer_free(found);
                     continue;
                 }
+                slack_http_reg_del(req);
                 if (req->callback)
-                    req->callback(req->workspace, -1, NULL, req->user_data);
+                {
+                    void (*cb)(struct t_weeslack_workspace *, int,
+                               const char *, void *) = req->callback;
+                    struct t_weeslack_workspace *ws = req->workspace;
+                    void *ud = req->user_data;
+                    req->callback = NULL;
+                    cb(ws, -1, NULL, ud);
+                }
                 free(body);
                 free(hdrs);
                 slack_http_request_free(req);
@@ -1151,7 +1324,20 @@ slack_http_curl_check_done(void)
             }
 
             if (req->callback)
-                req->callback(req->workspace, 0, body, req->user_data);
+            {
+                /* Detach before callback: callback may cancel/free. */
+                void (*cb)(struct t_weeslack_workspace *, int, const char *,
+                           void *) = req->callback;
+                struct t_weeslack_workspace *ws = req->workspace;
+                void *ud = req->user_data;
+                slack_http_reg_del(req);
+                req->callback = NULL;
+                cb(ws, 0, body, ud);
+            }
+            else
+            {
+                slack_http_reg_del(req);
+            }
             free(body);
             free(hdrs);
             slack_http_request_free(req);
@@ -1270,12 +1456,24 @@ slack_http_api_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
 
     if (!x || !ptr || n == 0)
         return n;
+    if (size != 0 && nmemb > (size_t)SLACK_HTTP_API_RESP_MAX / size)
+        return 0; /* overflow */
+    if (n > (size_t)SLACK_HTTP_API_RESP_MAX ||
+        x->resp_len > (size_t)SLACK_HTTP_API_RESP_MAX - n - 1)
+        return 0;
     if (x->resp_len + n + 1 > x->resp_cap)
     {
         size_t ncap = x->resp_cap ? x->resp_cap * 2
                                   : (size_t)SLACK_HTTP_API_RESP_INIT;
         while (ncap < x->resp_len + n + 1)
+        {
+            if (ncap > (size_t)SLACK_HTTP_API_RESP_MAX / 2)
+            {
+                ncap = x->resp_len + n + 1;
+                break;
+            }
             ncap *= 2;
+        }
         if (ncap > (size_t)SLACK_HTTP_API_RESP_MAX)
             return 0;
         nb = realloc(x->resp_body, ncap);
@@ -1328,8 +1526,13 @@ slack_http_api_curl_start(struct t_slack_http_request *request)
     char auth[640];
     char cookie_h[640];
     int timeout_ms;
+    int rc;
 
     if (!request || !request->workspace || !request->url)
+        return 0;
+    if (request->workspace->token &&
+        (strchr(request->workspace->token, '\r') ||
+         strchr(request->workspace->token, '\n')))
         return 0;
 
     ws = request->workspace;
@@ -1339,6 +1542,7 @@ slack_http_api_curl_start(struct t_slack_http_request *request)
 
     x->op = SLACK_CURL_API;
     x->api_req = request;
+    x->workspace = ws;
     x->url = strdup(request->url);
     x->easy = curl_easy_init();
     if (!x->easy || !x->url)
@@ -1357,7 +1561,9 @@ slack_http_api_curl_start(struct t_slack_http_request *request)
     curl_easy_setopt(x->easy, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(x->easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(x->easy, CURLOPT_TIMEOUT_MS, (long)timeout_ms);
-    curl_easy_setopt(x->easy, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(x->easy, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+    curl_easy_setopt(x->easy, CURLOPT_LOW_SPEED_LIMIT, 100L);
+    curl_easy_setopt(x->easy, CURLOPT_LOW_SPEED_TIME, 20L);
     curl_easy_setopt(x->easy, CURLOPT_WRITEFUNCTION, slack_http_api_write_cb);
     curl_easy_setopt(x->easy, CURLOPT_WRITEDATA, x);
     curl_easy_setopt(x->easy, CURLOPT_HEADERFUNCTION, slack_http_api_header_cb);
@@ -1371,16 +1577,53 @@ slack_http_api_curl_start(struct t_slack_http_request *request)
                          (long)strlen(request->postfields));
     }
 
-    snprintf(auth, sizeof(auth), "Authorization: Bearer %s",
-             ws->token ? ws->token : "");
+    rc = snprintf(auth, sizeof(auth), "Authorization: Bearer %s",
+                  ws->token ? ws->token : "");
+    if (rc < 0 || (size_t)rc >= sizeof(auth))
+    {
+        slack_http_curl_xfer_free(x);
+        return 0;
+    }
     hdr = curl_slist_append(hdr, auth);
+    if (!hdr)
+    {
+        slack_http_curl_xfer_free(x);
+        return 0;
+    }
     hdr = curl_slist_append(hdr, "Content-Type: application/x-www-form-urlencoded");
+    if (!hdr)
+    {
+        /* first entry leaked without list handle; free via fresh lookup */
+        slack_http_curl_xfer_free(x);
+        return 0;
+    }
     if (ws->cookie && ws->cookie[0])
     {
-        snprintf(cookie_h, sizeof(cookie_h), "Cookie: %s%s",
-                 (strncmp(ws->cookie, "d=", 2) == 0) ? "" : "d=",
-                 ws->cookie);
-        hdr = curl_slist_append(hdr, cookie_h);
+        if (strchr(ws->cookie, '\r') || strchr(ws->cookie, '\n'))
+        {
+            curl_slist_free_all(hdr);
+            slack_http_curl_xfer_free(x);
+            return 0;
+        }
+        rc = snprintf(cookie_h, sizeof(cookie_h), "Cookie: %s%s",
+                      (strncmp(ws->cookie, "d=", 2) == 0) ? "" : "d=",
+                      ws->cookie);
+        if (rc < 0 || (size_t)rc >= sizeof(cookie_h))
+        {
+            curl_slist_free_all(hdr);
+            slack_http_curl_xfer_free(x);
+            return 0;
+        }
+        {
+            struct curl_slist *nh = curl_slist_append(hdr, cookie_h);
+            if (!nh)
+            {
+                curl_slist_free_all(hdr);
+                slack_http_curl_xfer_free(x);
+                return 0;
+            }
+            hdr = nh;
+        }
     }
     curl_easy_setopt(x->easy, CURLOPT_HTTPHEADER, hdr);
     curl_easy_setopt(x->easy, CURLOPT_PRIVATE, hdr);
@@ -1388,13 +1631,8 @@ slack_http_api_curl_start(struct t_slack_http_request *request)
 
     if (!slack_http_curl_start(x))
     {
-        {
-            struct curl_slist *h = NULL;
-            curl_easy_getinfo(x->easy, CURLINFO_PRIVATE, (char **)&h);
-            if (h)
-                curl_slist_free_all(h);
-        }
         x->api_req = NULL;
+        /* PRIVATE slist freed inside xfer_free */
         slack_http_curl_xfer_free(x);
         return 0;
     }
@@ -1420,7 +1658,7 @@ slack_http_api_curl_cancel(struct t_slack_http_request *request)
             x->callback = NULL;
             if (x->easy)
             {
-                curl_easy_getinfo(x->easy, CURLINFO_PRIVATE, (char **)&hdr);
+                curl_easy_getinfo(x->easy, CURLINFO_PRIVATE, &hdr);
                 if (hdr)
                     curl_slist_free_all(hdr);
                 curl_easy_setopt(x->easy, CURLOPT_PRIVATE, NULL);
@@ -1438,12 +1676,29 @@ slack_http_curl_put_file(const char *url, const char *file_path,
                          t_slack_curl_done_cb callback,
                          void *user_data)
 {
+    return slack_http_curl_put_file_ws(NULL, url, file_path, content_type,
+                                       callback, user_data, NULL);
+}
+
+int
+slack_http_curl_put_file_ws(struct t_weeslack_workspace *ws,
+                            const char *url, const char *file_path,
+                            const char *content_type,
+                            t_slack_curl_done_cb callback,
+                            void *user_data,
+                            void (*free_user_data)(void *))
+{
     struct t_slack_curl_xfer *x;
     struct stat st;
     FILE *fp;
     int timeout_ms;
+    int rc;
 
     if (!url || !url[0] || !file_path || !file_path[0] || !callback)
+        return 0;
+    if (strncmp(url, "https://", 8) != 0)
+        return 0;
+    if (slack_http_multi_xfer_count() >= SLACK_HTTP_MAX_CONCURRENT)
         return 0;
     if (stat(file_path, &st) != 0 || !S_ISREG(st.st_mode))
         return 0;
@@ -1461,12 +1716,14 @@ slack_http_curl_put_file(const char *url, const char *file_path,
 
     x->op = SLACK_CURL_PUT;
     x->fp = fp;
+    x->workspace = ws;
     x->url = strdup(url);
     x->path = strdup(file_path);
     x->content_type = (content_type && content_type[0])
                           ? strdup(content_type) : NULL;
     x->callback = callback;
     x->user_data = user_data;
+    x->free_user_data = free_user_data;
     x->easy = curl_easy_init();
     if (!x->easy || !x->url || !x->path)
     {
@@ -1488,37 +1745,58 @@ slack_http_curl_put_file(const char *url, const char *file_path,
     curl_easy_setopt(x->easy, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(x->easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(x->easy, CURLOPT_TIMEOUT_MS, (long)timeout_ms);
+    curl_easy_setopt(x->easy, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+    curl_easy_setopt(x->easy, CURLOPT_LOW_SPEED_LIMIT, 100L);
+    curl_easy_setopt(x->easy, CURLOPT_LOW_SPEED_TIME, 60L);
     curl_easy_setopt(x->easy, CURLOPT_USERAGENT, "weeslack/" WEESLACK_VERSION);
     if (x->content_type)
     {
         struct curl_slist *hdr = NULL;
         char ct[256];
-        snprintf(ct, sizeof(ct), "Content-Type: %s", x->content_type);
+        rc = snprintf(ct, sizeof(ct), "Content-Type: %s", x->content_type);
+        if (rc < 0 || (size_t)rc >= sizeof(ct))
+        {
+            slack_http_curl_xfer_free(x);
+            return 0;
+        }
         hdr = curl_slist_append(hdr, ct);
+        if (!hdr)
+        {
+            slack_http_curl_xfer_free(x);
+            return 0;
+        }
         curl_easy_setopt(x->easy, CURLOPT_HTTPHEADER, hdr);
-        /* slist freed with easy via CURLOPT_PRIVATE or we leak small;
-         * attach as private for cleanup — store in content_type freed only.
-         * Use curl_easy_setopt PRIVATE for the slist. */
         curl_easy_setopt(x->easy, CURLOPT_PRIVATE, hdr);
     }
     slack_http_curl_apply_proxy_easy(x->easy);
 
     if (!slack_http_curl_start(x))
     {
-        if (callback)
-            callback(user_data, 0, 0);
-        /* x not linked; free carefully — callback already owns user_data */
-        {
-            struct curl_slist *hdr = NULL;
-            curl_easy_getinfo(x->easy, CURLINFO_PRIVATE, (char **)&hdr);
-            if (hdr)
-                curl_slist_free_all(hdr);
-        }
+        /* Do not invoke callback: transient full, caller may retry. */
         x->callback = NULL;
+        x->free_user_data = NULL;
+        x->user_data = NULL;
         slack_http_curl_xfer_free(x);
         return 0;
     }
     return 1;
+}
+
+static size_t
+slack_http_file_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    struct t_slack_curl_xfer *x = userdata;
+    size_t n;
+    if (!x || !x->fp || !ptr)
+        return 0;
+    if (size != 0 && nmemb > (size_t)0x40000000 / size)
+        return 0;
+    n = size * nmemb;
+    if (n == 0)
+        return 0;
+    if (fwrite(ptr, 1, n, x->fp) != n)
+        return 0;
+    return n;
 }
 
 int
@@ -1528,17 +1806,37 @@ slack_http_curl_get_file(const char *url, const char *path,
                          t_slack_curl_done_cb callback,
                          void *user_data)
 {
+    return slack_http_curl_get_file_ws(NULL, url, path, authorization, cookie,
+                                       callback, user_data, NULL);
+}
+
+int
+slack_http_curl_get_file_ws(struct t_weeslack_workspace *ws,
+                            const char *url, const char *path,
+                            const char *authorization,
+                            const char *cookie,
+                            t_slack_curl_done_cb callback,
+                            void *user_data,
+                            void (*free_user_data)(void *))
+{
     struct t_slack_curl_xfer *x;
     FILE *fp;
     char dir[640];
     char *slash;
     int timeout_ms;
     struct curl_slist *hdr = NULL;
+    int rc;
 
     if (!url || !url[0] || !path || !path[0] || !callback)
         return 0;
+    if (strncmp(url, "https://", 8) != 0 && strncmp(url, "http://", 7) != 0)
+        return 0;
+    if (slack_http_multi_xfer_count() >= SLACK_HTTP_MAX_CONCURRENT)
+        return 0;
 
-    snprintf(dir, sizeof(dir), "%s", path);
+    rc = snprintf(dir, sizeof(dir), "%s", path);
+    if (rc < 0 || (size_t)rc >= sizeof(dir))
+        return 0;
     slash = strrchr(dir, '/');
     if (slash && slash != dir)
     {
@@ -1559,6 +1857,7 @@ slack_http_curl_get_file(const char *url, const char *path,
 
     x->op = SLACK_CURL_GET;
     x->fp = fp;
+    x->workspace = ws;
     x->url = strdup(url);
     x->path = strdup(path);
     x->authorization = (authorization && authorization[0])
@@ -1566,6 +1865,7 @@ slack_http_curl_get_file(const char *url, const char *path,
     x->cookie = (cookie && cookie[0]) ? strdup(cookie) : NULL;
     x->callback = callback;
     x->user_data = user_data;
+    x->free_user_data = free_user_data;
     x->easy = curl_easy_init();
     if (!x->easy || !x->url || !x->path)
     {
@@ -1578,29 +1878,71 @@ slack_http_curl_get_file(const char *url, const char *path,
         timeout_ms = SLACK_HTTP_TIMEOUT_FALLBACK_MS;
 
     curl_easy_setopt(x->easy, CURLOPT_URL, x->url);
-    curl_easy_setopt(x->easy, CURLOPT_WRITEDATA, x->fp);
-    curl_easy_setopt(x->easy, CURLOPT_WRITEFUNCTION, NULL); /* default fwrite */
+    curl_easy_setopt(x->easy, CURLOPT_WRITEDATA, x);
+    curl_easy_setopt(x->easy, CURLOPT_WRITEFUNCTION, slack_http_file_write_cb);
     curl_easy_setopt(x->easy, CURLOPT_ERRORBUFFER, x->errbuf);
     curl_easy_setopt(x->easy, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(x->easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(x->easy, CURLOPT_TIMEOUT_MS, (long)timeout_ms);
+    curl_easy_setopt(x->easy, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+    curl_easy_setopt(x->easy, CURLOPT_LOW_SPEED_LIMIT, 100L);
+    curl_easy_setopt(x->easy, CURLOPT_LOW_SPEED_TIME, 30L);
     curl_easy_setopt(x->easy, CURLOPT_USERAGENT, "weeslack/" WEESLACK_VERSION);
 
     if (x->authorization)
     {
         char ah[640];
-        snprintf(ah, sizeof(ah), "Authorization: %s", x->authorization);
+        if (strchr(x->authorization, '\r') || strchr(x->authorization, '\n'))
+        {
+            slack_http_curl_xfer_free(x);
+            return 0;
+        }
+        rc = snprintf(ah, sizeof(ah), "Authorization: %s", x->authorization);
+        if (rc < 0 || (size_t)rc >= sizeof(ah))
+        {
+            slack_http_curl_xfer_free(x);
+            return 0;
+        }
         hdr = curl_slist_append(hdr, ah);
+        if (!hdr)
+        {
+            slack_http_curl_xfer_free(x);
+            return 0;
+        }
     }
     if (x->cookie)
     {
-        char ch[640];
+        char ch[768];
+        if (strchr(x->cookie, '\r') || strchr(x->cookie, '\n'))
+        {
+            if (hdr)
+                curl_slist_free_all(hdr);
+            slack_http_curl_xfer_free(x);
+            return 0;
+        }
         /* Accept raw cookie or full "Cookie: …" */
         if (weechat_strncasecmp(x->cookie, "Cookie:", 7) == 0)
-            snprintf(ch, sizeof(ch), "%s", x->cookie);
+            rc = snprintf(ch, sizeof(ch), "%s", x->cookie);
         else
-            snprintf(ch, sizeof(ch), "Cookie: %s", x->cookie);
-        hdr = curl_slist_append(hdr, ch);
+            rc = snprintf(ch, sizeof(ch), "Cookie: %s", x->cookie);
+        if (rc < 0 || (size_t)rc >= sizeof(ch))
+        {
+            if (hdr)
+                curl_slist_free_all(hdr);
+            slack_http_curl_xfer_free(x);
+            return 0;
+        }
+        {
+            struct curl_slist *nh = curl_slist_append(hdr, ch);
+            if (!nh)
+            {
+                if (hdr)
+                    curl_slist_free_all(hdr);
+                slack_http_curl_xfer_free(x);
+                return 0;
+            }
+            hdr = nh;
+        }
     }
     if (hdr)
     {
@@ -1615,15 +1957,10 @@ slack_http_curl_get_file(const char *url, const char *path,
          * Multi full or add failed — do not invoke callback (caller may
          * re-queue). Drop the empty partial file opened above.
          */
-        {
-            struct curl_slist *h = NULL;
-            curl_easy_getinfo(x->easy, CURLINFO_PRIVATE, (char **)&h);
-            if (h)
-                curl_slist_free_all(h);
-        }
         if (x->path)
             unlink(x->path);
         x->callback = NULL;
+        x->free_user_data = NULL;
         x->user_data = NULL;
         slack_http_curl_xfer_free(x);
         return 0;
@@ -1636,10 +1973,22 @@ slack_http_curl_get_body(const char *url,
                          t_slack_curl_body_cb callback,
                          void *user_data)
 {
+    return slack_http_curl_get_body_ws(NULL, url, callback, user_data, NULL);
+}
+
+int
+slack_http_curl_get_body_ws(struct t_weeslack_workspace *ws,
+                            const char *url,
+                            t_slack_curl_body_cb callback,
+                            void *user_data,
+                            void (*free_user_data)(void *))
+{
     struct t_slack_curl_xfer *x;
     int timeout_ms;
 
     if (!url || !url[0] || !callback)
+        return 0;
+    if (slack_http_multi_xfer_count() >= SLACK_HTTP_MAX_CONCURRENT)
         return 0;
 
     x = calloc(1, sizeof(*x));
@@ -1647,9 +1996,11 @@ slack_http_curl_get_body(const char *url,
         return 0;
 
     x->op = SLACK_CURL_BODY;
+    x->workspace = ws;
     x->url = strdup(url);
     x->body_cb = callback;
     x->user_data = user_data;
+    x->free_user_data = free_user_data;
     x->easy = curl_easy_init();
     if (!x->easy || !x->url)
     {
@@ -1667,7 +2018,9 @@ slack_http_curl_get_body(const char *url,
     curl_easy_setopt(x->easy, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(x->easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(x->easy, CURLOPT_TIMEOUT_MS, (long)timeout_ms);
-    curl_easy_setopt(x->easy, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(x->easy, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+    curl_easy_setopt(x->easy, CURLOPT_LOW_SPEED_LIMIT, 100L);
+    curl_easy_setopt(x->easy, CURLOPT_LOW_SPEED_TIME, 20L);
     curl_easy_setopt(x->easy, CURLOPT_WRITEFUNCTION, slack_http_api_write_cb);
     curl_easy_setopt(x->easy, CURLOPT_WRITEDATA, x);
     slack_http_curl_apply_proxy_easy(x->easy);
@@ -1675,6 +2028,8 @@ slack_http_curl_get_body(const char *url,
     if (!slack_http_curl_start(x))
     {
         x->body_cb = NULL;
+        x->free_user_data = NULL;
+        x->user_data = NULL;
         slack_http_curl_xfer_free(x);
         return 0;
     }
@@ -1682,10 +2037,43 @@ slack_http_curl_get_body(const char *url,
 }
 
 void
+slack_http_curl_cancel_workspace(struct t_weeslack_workspace *ws)
+{
+    struct t_slack_curl_xfer *x, *next;
+
+    if (!ws)
+        return;
+    for (x = g_curl_xfers; x; x = next)
+    {
+        next = x->next;
+        if (x->workspace == ws ||
+            (x->op == SLACK_CURL_API && x->api_req &&
+             x->api_req->workspace == ws))
+        {
+            /* No callbacks: owner workspace is going away. */
+            x->callback = NULL;
+            x->body_cb = NULL;
+            if (x->op == SLACK_CURL_API && x->api_req)
+            {
+                struct t_slack_http_request *req = x->api_req;
+                x->api_req = NULL;
+                req->in_flight = 0;
+                if (g_inflight > 0)
+                    g_inflight--;
+                slack_http_request_free(req);
+            }
+            if (x->op == SLACK_CURL_GET && x->path)
+                unlink(x->path);
+            slack_http_curl_unlink(x);
+            slack_http_curl_xfer_free(x);
+        }
+    }
+}
+
+void
 slack_http_curl_multi_shutdown(void)
 {
     struct t_slack_curl_xfer *x, *next;
-    struct curl_slist *hdr;
     struct t_slack_http_request *req;
 
     if (g_curl_timer)
@@ -1697,11 +2085,6 @@ slack_http_curl_multi_shutdown(void)
     for (x = g_curl_xfers; x; x = next)
     {
         next = x->next;
-        hdr = NULL;
-        if (x->easy)
-            curl_easy_getinfo(x->easy, CURLINFO_PRIVATE, (char **)&hdr);
-        if (hdr)
-            curl_slist_free_all(hdr);
         /* Do not invoke callbacks on unload — user_data may be mid-free. */
         x->callback = NULL;
         x->body_cb = NULL;
@@ -1715,6 +2098,9 @@ slack_http_curl_multi_shutdown(void)
             /* Free without re-entering cancel (api_req already detached). */
             slack_http_request_free(req);
         }
+        if (x->op == SLACK_CURL_GET && x->path)
+            unlink(x->path);
+        slack_http_curl_unlink(x);
         slack_http_curl_xfer_free(x);
     }
     g_curl_xfers = NULL;

@@ -21,13 +21,16 @@ struct t_slack_http_request
     int flags;
     int tries;
     int max_tries;
+    int rate_hits;
     time_t retry_not_before;
     int in_flight;
+    int reg_linked;
     struct t_weeslack_workspace *workspace;
     void (*callback)(struct t_weeslack_workspace *workspace,
                      int return_code, const char *output,
                      void *user_data);
     void *user_data;
+    void (*free_user_data)(void *user_data);
     struct t_hook *hook;
 
     /* global registry (cancel on disconnect) */
@@ -37,6 +40,7 @@ struct t_slack_http_request
     /* wait queues (fast / slow) */
     struct t_slack_http_request *q_next;
     struct t_slack_http_request *q_prev;
+    int q_linked; /* 0=none 1=fast 2=slow */
 };
 
 extern struct t_slack_http_request *slack_http_request_new(
@@ -60,6 +64,10 @@ extern struct t_slack_http_request *slack_http_request_new_flags(
 
 extern void slack_http_request_free(struct t_slack_http_request *request);
 extern void slack_http_requests_cancel(struct t_weeslack_workspace *workspace);
+
+/* Set owner cleanup for request user_data (invoked on free/cancel/shutdown). */
+extern void slack_http_request_set_free(struct t_slack_http_request *request,
+                                        void (*free_fn)(void *));
 
 extern void slack_http_set_cooldown(int seconds);
 extern int slack_http_on_cooldown(void);
@@ -88,6 +96,12 @@ extern int slack_http_curl_put_file(const char *url, const char *file_path,
                                     const char *content_type,
                                     t_slack_curl_done_cb callback,
                                     void *user_data);
+extern int slack_http_curl_put_file_ws(struct t_weeslack_workspace *ws,
+                                       const char *url, const char *file_path,
+                                       const char *content_type,
+                                       t_slack_curl_done_cb callback,
+                                       void *user_data,
+                                       void (*free_user_data)(void *));
 
 /* GET url → path (creates parent dirs).
  * authorization: "Bearer …" or NULL (public CDN).
@@ -97,6 +111,13 @@ extern int slack_http_curl_get_file(const char *url, const char *path,
                                     const char *cookie,
                                     t_slack_curl_done_cb callback,
                                     void *user_data);
+extern int slack_http_curl_get_file_ws(struct t_weeslack_workspace *ws,
+                                       const char *url, const char *path,
+                                       const char *authorization,
+                                       const char *cookie,
+                                       t_slack_curl_done_cb callback,
+                                       void *user_data,
+                                       void (*free_user_data)(void *));
 
 /*
  * GET url into memory (OAuth, etc.). body is valid only during callback.
@@ -107,6 +128,14 @@ typedef void (*t_slack_curl_body_cb)(void *user_data, int ok, long http_code,
 extern int slack_http_curl_get_body(const char *url,
                                     t_slack_curl_body_cb callback,
                                     void *user_data);
+extern int slack_http_curl_get_body_ws(struct t_weeslack_workspace *ws,
+                                       const char *url,
+                                       t_slack_curl_body_cb callback,
+                                       void *user_data,
+                                       void (*free_user_data)(void *));
+
+/* Cancel all multi transfers for a workspace (no callbacks). */
+extern void slack_http_curl_cancel_workspace(struct t_weeslack_workspace *ws);
 
 /* Cancel all multi transfers (plugin end). */
 extern void slack_http_curl_multi_shutdown(void);
