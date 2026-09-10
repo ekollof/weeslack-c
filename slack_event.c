@@ -11068,12 +11068,15 @@ slack_event_auto_download_message_files(struct t_weeslack_workspace *workspace,
             filetype && filetype[0] &&
             !strstr(preferred, filetype))
         {
-            char base[256];
             size_t flen = strlen(filetype);
+            size_t blen = strlen(preferred);
 
-            snprintf(base, sizeof(base), "%s", preferred);
-            if (strlen(base) + 1 + flen < sizeof(preferred))
-                snprintf(preferred, sizeof(preferred), "%s.%s", base, filetype);
+            if (blen + 1 + flen < sizeof(preferred))
+            {
+                preferred[blen] = '.';
+                memcpy(preferred + blen + 1, filetype, flen);
+                preferred[blen + 1 + flen] = '\0';
+            }
         }
 
         slack_event_download_file_ex(workspace, url, buffer, origin,
@@ -11222,10 +11225,16 @@ slack_event_history_prep_message_files(struct t_weeslack_workspace *workspace,
         {
             char base[256];
             size_t flen = strlen(filetype);
+            size_t blen;
 
             snprintf(base, sizeof(base), "%s", preferred);
-            if (strlen(base) + 1 + flen < sizeof(preferred))
-                snprintf(preferred, sizeof(preferred), "%s.%s", base, filetype);
+            blen = strlen(base);
+            if (blen + 1 + flen < sizeof(preferred))
+            {
+                preferred[blen] = '.';
+                memcpy(preferred + blen + 1, filetype, flen);
+                preferred[blen + 1 + flen] = '\0';
+            }
         }
 
         /*
