@@ -326,15 +326,35 @@ weeslack_connect_one_token(const char *token_raw, const char *ws_id,
         return 0;
     weeslack_token_split_parts(token_copy, &token_part, &cookie_part);
 
-    ws = weeslack_workspace_search(ws_id);
-    if (!ws)
-        ws = weeslack_workspace_new(ws_id, token_part, cookie_part);
-    else
+    /* Credentials identify an existing workspace; list positions do not. */
+    for (ws = weeslack_workspaces; ws; ws = ws->next_workspace)
     {
-        free(ws->token);
-        ws->token = strdup(token_part);
-        free(ws->cookie);
-        ws->cookie = cookie_part ? strdup(cookie_part) : NULL;
+        if (ws->token && strcmp(ws->token, token_part) == 0 &&
+            strcmp(ws->cookie ? ws->cookie : "",
+                   cookie_part ? cookie_part : "") == 0)
+            break;
+    }
+    if (!ws)
+    {
+        char new_id[32];
+        unsigned int suffix = 0;
+        struct t_weeslack_workspace *other;
+        snprintf(new_id, sizeof(new_id), "%s", ws_id);
+        for (;;)
+        {
+            for (other = weeslack_workspaces; other; other = other->next_workspace)
+                if (other->id && strcmp(other->id, new_id) == 0)
+                    break;
+            if (!other)
+                break;
+            if (++suffix == 0)
+            {
+                free(token_copy);
+                return 0;
+            }
+            snprintf(new_id, sizeof(new_id), "ws%u", suffix);
+        }
+        ws = weeslack_workspace_new(new_id, token_part, cookie_part);
     }
     free(token_copy);
 
@@ -447,7 +467,25 @@ weeslack_delayed_connect_cb(const void *pointer, void *data,
     if (ctx)
     {
         weeslack_delayed_unlink(ctx);
-        weeslack_connect_one_token(ctx->token, ctx->ws_id, NULL);
+        /* Config may have changed while this staggered connect was waiting. */
+        const char *configured = weechat_config_string(weeslack_config.token);
+        char *copy = configured ? strdup(configured) : NULL;
+        char *save, *entry;
+        if (copy)
+        {
+            for (entry = strtok_r(copy, ",", &save); entry;
+                 entry = strtok_r(NULL, ",", &save))
+            {
+                while (*entry == ' ' || *entry == '\t')
+                    entry++;
+                if (strcmp(entry, ctx->token) == 0)
+                {
+                    weeslack_connect_one_token(ctx->token, ctx->ws_id, NULL);
+                    break;
+                }
+            }
+            free(copy);
+        }
         free(ctx->token);
         free(ctx->ws_id);
         free(ctx);
@@ -1134,6 +1172,9 @@ weeslack_workspace_unregister(struct t_weeslack_workspace *ws,
     }
     ws->bg_history_scheduled = 0;
 
+    if (buffer && weeslack_workspace_from_buffer(buffer) == ws &&
+        strcmp(weechat_buffer_get_string(buffer, "plugin"), "weeslack") == 0)
+        buffer = NULL;
     weeslack_workspace_close_buffers(ws);
 
     /* Drop channel / user / bot / subteam / custom emoji for this team. */
@@ -1527,7 +1568,7 @@ weeslack_command_cslack(const void *pointer, void *data,
         {
             weechat_printf(buffer,
                             "%sweeslack: will retire workspace \"%s\" "
-                            "(id=%s%s%s%s) — disconnect, close buffers, "
+                            "(id=%s%s%s) — disconnect, close buffers, "
                             "remove token from config",
                             weechat_prefix("error"),
                             ws->name ? ws->name : "?",
@@ -5823,9 +5864,10 @@ weeslack_workspace_new(const char *name, const char *token, const char *cookie)
     if (!name || !name[0] || !token || !token[0])
         return NULL;
 
-    workspace = weeslack_workspace_search(name);
-    if (workspace)
-        return workspace;
+    for (workspace = weeslack_workspaces; workspace;
+         workspace = workspace->next_workspace)
+        if (workspace->id && strcmp(workspace->id, name) == 0)
+            return workspace;
 
     workspace = calloc(1, sizeof(struct t_weeslack_workspace));
     if (!workspace)
