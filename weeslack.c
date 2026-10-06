@@ -1240,22 +1240,24 @@ weeslack_token_config_append(struct t_gui_buffer *buffer, const char *token,
 }
 
 static void
-weeslack_register_oauth_done(void *user_data, int ok, long http_code,
-                             const char *body)
+weeslack_register_oauth_done(struct t_weeslack_workspace *workspace,
+                             int return_code, const char *body, void *user_data)
 {
     struct t_gui_buffer *buffer = user_data;
     struct json_object *json, *ok_obj, *tok_obj, *team_obj, *err_obj;
     int api_ok = 0;
 
+    (void)workspace;
+
     /* Buffer may have closed while OAuth was in flight. */
     if (buffer && !slack_buffer_search(buffer))
         buffer = NULL;
 
-    if (!ok || !body || !body[0])
+    if (return_code != 0 || !body || !body[0])
     {
         weechat_printf(buffer,
-                        "%sweeslack: OAuth request failed (HTTP %ld)",
-                        weechat_prefix("error"), http_code);
+                        "%sweeslack: OAuth request failed",
+                        weechat_prefix("error"));
         return;
     }
 
@@ -1311,7 +1313,6 @@ weeslack_command_register(struct t_gui_buffer *buffer, int argc, char **argv,
 {
     int nothirdparty = 0;
     const char *code = NULL;
-    char url[1024];
     const char *redirect;
 
     if (argc >= 3)
@@ -1380,51 +1381,45 @@ weeslack_command_register(struct t_gui_buffer *buffer, int argc, char **argv,
         return;
     }
 
-    /* Percent-encode code for query string */
+    /* Queue the exchange as a form POST; the HTTP layer encodes each field. */
     {
-        char code_enc[512];
-        size_t i, j = 0;
-        for (i = 0; code[i]; i++)
+        struct json_object *params = json_object_new_object();
+        const char *keys[] = {"client_id", "client_secret", "redirect_uri", "code"};
+        const char *values[] = {
+            WEESLACK_OAUTH_CLIENT_ID, WEESLACK_OAUTH_CLIENT_SECRET,
+            nothirdparty ? "http://not.a.realhost/"
+                         : "https://wee-slack.github.io/wee-slack/oauth", code
+        };
+        size_t i;
+        int queued = 0;
+        if (!params)
+            goto exchange_failed;
+        for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
         {
-            unsigned char c = (unsigned char)code[i];
-            if (j + 3 >= sizeof(code_enc))
+            struct json_object *value = json_object_new_string(values[i]);
+            if (!value)
+                break;
+            if (json_object_object_add(params, keys[i], value) != 0)
             {
-                weechat_printf(buffer,
-                                "%sweeslack: OAuth code is too long",
-                                weechat_prefix("error"));
-                return;
-            }
-            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                (c >= '0' && c <= '9') || c == '-' || c == '_' ||
-                c == '.' || c == '~')
-                code_enc[j++] = (char)c;
-            else
-            {
-                code_enc[j++] = '%';
-                code_enc[j++] = "0123456789ABCDEF"[c >> 4];
-                code_enc[j++] = "0123456789ABCDEF"[c & 0xF];
+                json_object_put(value);
+                break;
             }
         }
-        code_enc[j] = '\0';
-
-        snprintf(url, sizeof(url),
-                 "https://slack.com/api/oauth.access?"
-                 "client_id=%s&client_secret=%s&redirect_uri=%s&code=%s",
-                 WEESLACK_OAUTH_CLIENT_ID,
-                 WEESLACK_OAUTH_CLIENT_SECRET,
-                 redirect,
-                 code_enc);
+        if (i == sizeof(keys) / sizeof(keys[0]))
+            queued = slack_http_request_new(NULL, "oauth.access", params,
+                                            weeslack_register_oauth_done,
+                                            buffer) != NULL;
+        json_object_put(params);
+        if (!queued)
+            goto exchange_failed;
+        weechat_printf(buffer, "%sweeslack: queued OAuth code exchange…",
+                        weechat_prefix("network"));
+        return;
     }
 
-    weechat_printf(buffer, "%sweeslack: exchanging OAuth code…",
-                    weechat_prefix("network"));
-    if (!slack_http_curl_get_body(url, weeslack_register_oauth_done, buffer))
-    {
-        weechat_printf(buffer,
-                        "%sweeslack: could not start OAuth request "
-                        "(HTTP busy or curl error)",
-                        weechat_prefix("error"));
-    }
+exchange_failed:
+    weechat_printf(buffer, "%sweeslack: could not queue OAuth request",
+                    weechat_prefix("error"));
 }
 
 static int

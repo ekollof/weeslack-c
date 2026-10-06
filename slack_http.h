@@ -43,6 +43,7 @@ struct t_slack_http_request
     int q_linked; /* 0=none 1=fast 2=slow */
 };
 
+/* workspace may be NULL only for unauthenticated oauth.access exchange. */
 extern struct t_slack_http_request *slack_http_request_new(
     struct t_weeslack_workspace *workspace,
     const char *method,

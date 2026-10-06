@@ -432,14 +432,15 @@ static int slack_http_multi_xfer_count(void);
 static void
 slack_http_start_request(struct t_slack_http_request *request)
 {
-    if (!request || !request->workspace || !request->url)
+    if (!request || !request->url)
     {
         if (request)
             slack_http_request_free(request);
         return;
     }
 
-    if (!request->workspace->token || !request->workspace->token[0])
+    if (request->workspace &&
+        (!request->workspace->token || !request->workspace->token[0]))
     {
         /* Detach before callback: callback may call requests_cancel. */
         slack_http_reg_del(request);
@@ -811,7 +812,9 @@ slack_http_request_new_flags(struct t_weeslack_workspace *workspace,
     char *form_body = NULL;
     int rc;
 
-    if (!workspace || !workspace->token || !method || !method[0])
+    /* Only OAuth code exchange may run without workspace credentials. */
+    if (!method || !method[0] ||
+        (workspace ? !workspace->token : strcmp(method, "oauth.access") != 0))
         return NULL;
     if (strchr(method, '/') || strchr(method, ' ') || strchr(method, '\r') ||
         strchr(method, '\n'))
@@ -1086,6 +1089,14 @@ slack_http_curl_unlink(struct t_slack_curl_xfer *x)
     }
 }
 
+static int
+slack_http_response_is_ratelimited(long http_code, const char *body)
+{
+    return http_code == 429 ||
+        (body && strstr(body, "ratelimited") &&
+         slack_http_body_is_ratelimited(body));
+}
+
 static void
 slack_http_curl_check_done(void)
 {
@@ -1165,11 +1176,8 @@ slack_http_curl_check_done(void)
             if (g_inflight > 0)
                 g_inflight--;
 
-            /* Only sniff for ratelimited on 429 to avoid double JSON parse. */
-            limited = (http_code == 429);
-            if (!limited && http_code != 200 && body && body[0] &&
-                strstr(body, "ratelimited"))
-                limited = slack_http_body_is_ratelimited(body);
+            /* Slack may report a JSON rate-limit error even with HTTP 200. */
+            limited = slack_http_response_is_ratelimited(http_code, body);
 
             if (msg->data.result != CURLE_OK)
             {
@@ -1295,7 +1303,8 @@ slack_http_curl_check_done(void)
                 continue;
             }
 
-            if (weechat_config_boolean(weeslack_config.record_events))
+            if (strcmp(req->method, "oauth.access") != 0 &&
+                weechat_config_boolean(weeslack_config.record_events))
             {
                 char line[1536];
                 char body_snip[512];
@@ -1528,9 +1537,9 @@ slack_http_api_curl_start(struct t_slack_http_request *request)
     int timeout_ms;
     int rc;
 
-    if (!request || !request->workspace || !request->url)
+    if (!request || !request->url)
         return 0;
-    if (request->workspace->token &&
+    if (request->workspace && request->workspace->token &&
         (strchr(request->workspace->token, '\r') ||
          strchr(request->workspace->token, '\n')))
         return 0;
@@ -1577,27 +1586,34 @@ slack_http_api_curl_start(struct t_slack_http_request *request)
                          (long)strlen(request->postfields));
     }
 
-    rc = snprintf(auth, sizeof(auth), "Authorization: Bearer %s",
-                  ws->token ? ws->token : "");
-    if (rc < 0 || (size_t)rc >= sizeof(auth))
+    if (ws)
     {
-        slack_http_curl_xfer_free(x);
-        return 0;
+        rc = snprintf(auth, sizeof(auth), "Authorization: Bearer %s",
+                      ws->token ? ws->token : "");
+        if (rc < 0 || (size_t)rc >= sizeof(auth))
+        {
+            slack_http_curl_xfer_free(x);
+            return 0;
+        }
+        hdr = curl_slist_append(NULL, auth);
+        if (!hdr)
+        {
+            slack_http_curl_xfer_free(x);
+            return 0;
+        }
     }
-    hdr = curl_slist_append(hdr, auth);
-    if (!hdr)
     {
-        slack_http_curl_xfer_free(x);
-        return 0;
+        struct curl_slist *nh = curl_slist_append(
+            hdr, "Content-Type: application/x-www-form-urlencoded");
+        if (!nh)
+        {
+            curl_slist_free_all(hdr);
+            slack_http_curl_xfer_free(x);
+            return 0;
+        }
+        hdr = nh;
     }
-    hdr = curl_slist_append(hdr, "Content-Type: application/x-www-form-urlencoded");
-    if (!hdr)
-    {
-        /* first entry leaked without list handle; free via fresh lookup */
-        slack_http_curl_xfer_free(x);
-        return 0;
-    }
-    if (ws->cookie && ws->cookie[0])
+    if (ws && ws->cookie && ws->cookie[0])
     {
         if (strchr(ws->cookie, '\r') || strchr(ws->cookie, '\n'))
         {
