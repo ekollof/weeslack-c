@@ -72,7 +72,7 @@ asan-run:
 $(PLUGIN_FILE): $(OBJS)
 	$(CC) -shared -o $@ $^ $(LDFLAGS)
 
-%.o: %.c $(PLUGIN_NAME).h
+%.o: %.c $(wildcard *.h)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
@@ -91,4 +91,7 @@ install: $(PLUGIN_FILE)
 uninstall:
 	rm -f $(DESTDIR)$(LIBDIR)/$(PLUGIN_FILE)
 
-.PHONY: all clean install uninstall asan asan-install asan-run
+test: $(PLUGIN_FILE)
+	./tests/run.sh
+
+.PHONY: all clean install uninstall asan asan-install asan-run test

@@ -6,6 +6,7 @@
 #include <openssl/ssl.h>
 
 struct t_weeslack_workspace;
+struct t_slack_ws_write;
 
 struct t_slack_ws
 {
@@ -22,6 +23,9 @@ struct t_slack_ws
     struct t_hook *hook_fd;
     struct t_hook *hook_ping;
     struct t_hook *hook_reconnect;
+    struct t_slack_ws_write *write_head;
+    struct t_slack_ws_write *write_tail;
+    size_t write_bytes;
     char *recv_buffer;
     size_t recv_buffer_len;
     /* Fragmented message reassembly (RFC6455 FIN==0 / opcode 0x0). */

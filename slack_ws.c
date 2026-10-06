@@ -3,6 +3,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <assert.h>
+#include <errno.h>
 #include <sys/socket.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -182,45 +183,90 @@ slack_ws_free(struct t_slack_ws *ws)
     free(ws);
 }
 
-static int
-slack_ws_send_raw(struct t_slack_ws *ws, const void *data, size_t len)
+struct t_slack_ws_write
 {
-    size_t sent = 0;
-    if (!ws || !data)
-        return -1;
-    if (len == 0)
-        return 0;
-    if (len > (size_t)0x7fffffff)
-        return -1;
-    while (sent < len)
+    unsigned char *data;
+    size_t len;
+    size_t offset;
+    struct t_slack_ws_write *next;
+};
+
+/* Keep each TLS write buffer unchanged across WANT_READ/WANT_WRITE retries. */
+static int
+slack_ws_flush_writes(struct t_slack_ws *ws)
+{
+    while (ws->write_head)
     {
+        struct t_slack_ws_write *item = ws->write_head;
         ssize_t n;
         if (ws->ssl)
         {
-            int w = (int)(len - sent);
-            n = SSL_write(ws->ssl, (const char *)data + sent, w);
+            n = SSL_write(ws->ssl, item->data + item->offset,
+                          (int)(item->len - item->offset));
             if (n <= 0)
             {
-                int e = SSL_get_error(ws->ssl, (int)n);
-                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
-                    return -1; /* caller may retry on next fd event */
+                int error = SSL_get_error(ws->ssl, (int)n);
+                if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE)
+                    return 0;
                 return -1;
             }
         }
         else
         {
-            if (ws->fd < 0)
-                return -1;
-            n = send(ws->fd, (const char *)data + sent, len - sent, MSG_NOSIGNAL);
-            if (n < 0)
-                return -1;
-            if (n == 0)
+            n = send(ws->fd, item->data + item->offset,
+                     item->len - item->offset, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                return 0;
+            if (n <= 0)
                 return -1;
         }
-        sent += (size_t)n;
-        /* SSL_write may accept partial; loop until done */
-        if (ws->ssl && sent < len && (len - sent) > 0)
-            continue;
+        item->offset += (size_t)n;
+        ws->write_bytes -= (size_t)n;
+        if (item->offset == item->len)
+        {
+            ws->write_head = item->next;
+            if (!ws->write_head)
+                ws->write_tail = NULL;
+            free(item->data);
+            free(item);
+        }
+    }
+    return 0;
+}
+
+static int
+slack_ws_send_raw(struct t_slack_ws *ws, const void *data, size_t len)
+{
+    struct t_slack_ws_write *item;
+    if (!ws || !data || ws->fd < 0)
+        return -1;
+    if (len == 0)
+        return 0;
+    if (len > SLACK_WS_MAX_BUFFER || ws->write_bytes > SLACK_WS_MAX_BUFFER - len)
+        return -1;
+    item = calloc(1, sizeof(*item));
+    if (!item)
+        return -1;
+    item->data = calloc(len, 1);
+    if (!item->data)
+    {
+        free(item);
+        return -1;
+    }
+    memcpy(item->data, data, len);
+    item->len = len;
+    if (ws->write_tail)
+        ws->write_tail->next = item;
+    else
+        ws->write_head = item;
+    ws->write_tail = item;
+    ws->write_bytes += len;
+    if (slack_ws_flush_writes(ws) != 0)
+    {
+        slack_ws_reconnect(ws);
+        return -1;
     }
     return 0;
 }
@@ -234,9 +280,11 @@ slack_ws_send_frame(struct t_slack_ws *ws, unsigned char opcode,
     unsigned char mask[4];
     size_t header_len;
     size_t i;
-    unsigned char *masked = NULL;
+    unsigned char *frame;
+    int rc;
 
-    if (!ws || (!ws->ssl && ws->fd < 0))
+    if (!ws || (!ws->ssl && ws->fd < 0) ||
+        (len && !payload) || len > SLACK_WS_MAX_FRAME)
         return -1;
 
     if (RAND_bytes(mask, 4) != 1)
@@ -272,29 +320,17 @@ slack_ws_send_frame(struct t_slack_ws *ws, unsigned char opcode,
     memcpy(header + header_len, mask, 4);
     header_len += 4;
 
-    if (len > 0)
-    {
-        masked = malloc(len);
-        if (!masked)
-            return -1;
-        for (i = 0; i < len; i++)
-            masked[i] = ((const unsigned char *)payload)[i] ^ mask[i % 4];
-    }
-
-    if (slack_ws_send_raw(ws, header, header_len) != 0)
-    {
-        free(masked);
+    /* Queue a complete frame atomically so allocation failure cannot leave
+     * a header on the wire without its payload. */
+    frame = calloc(header_len + len, 1);
+    if (!frame)
         return -1;
-    }
-    if (masked)
-    {
-        int rc = slack_ws_send_raw(ws, masked, len);
-        free(masked);
-        if (rc != 0)
-            return -1;
-    }
-
-    return 0;
+    memcpy(frame, header, header_len);
+    for (i = 0; i < len; i++)
+        frame[header_len + i] = ((const unsigned char *)payload)[i] ^ mask[i % 4];
+    rc = slack_ws_send_raw(ws, frame, header_len + len);
+    free(frame);
+    return rc;
 }
 
 static ssize_t
@@ -753,6 +789,14 @@ slack_ws_read_cb(const void *pointer, void *data, int fd)
         return WEECHAT_RC_OK;
     }
 
+    if (slack_ws_flush_writes(ws) != 0)
+    {
+        slack_ws_reconnect(ws);
+        return WEECHAT_RC_OK;
+    }
+    if (ws->write_head)
+        return WEECHAT_RC_OK;
+
     n = slack_ws_recv_raw(ws, buf, sizeof(buf));
     if (n <= 0)
     {
@@ -1172,6 +1216,15 @@ slack_ws_disconnect(struct t_slack_ws *ws)
     ws->connecting = 0;
     ws->tls_handshake_done = 0;
     ws->handshake_done = 0;
+    while (ws->write_head)
+    {
+        struct t_slack_ws_write *item = ws->write_head;
+        ws->write_head = item->next;
+        free(item->data);
+        free(item);
+    }
+    ws->write_tail = NULL;
+    ws->write_bytes = 0;
     free(ws->recv_buffer);
     ws->recv_buffer = NULL;
     ws->recv_buffer_len = 0;
