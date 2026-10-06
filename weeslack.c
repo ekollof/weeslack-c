@@ -951,11 +951,12 @@ weeslack_cmd_message_ts(struct t_gui_buffer *buffer, const char *channel_id,
 
 /* ---- OAuth register (wee-slack compatible client id) ---- */
 
-/* Public wee-slack app credentials (not a secret). */
+/* Public wee-slack app credentials (not a secret).
+ * Redirects are query-encoded values: pass through %s without escaping again. */
 #define WEESLACK_OAUTH_CLIENT_ID     "2468770254.51917335286"
 #define WEESLACK_OAUTH_CLIENT_SECRET "dcb7fe380a000cba0cca3169a5fe8d70"
-#define WEESLACK_OAUTH_REDIRECT_GH   "https://wee-slack.github.io/wee-slack/oauth"
-#define WEESLACK_OAUTH_REDIRECT_NTP  "http://not.a.realhost/"
+#define WEESLACK_OAUTH_REDIRECT_GH   "https%3A%2F%2Fwee-slack.github.io%2Fwee-slack%2Foauth"
+#define WEESLACK_OAUTH_REDIRECT_NTP  "http%3A%2F%2Fnot.a.realhost%2F"
 
 /*
  * Remove a workspace's token from the comma-separated config list.
@@ -1304,9 +1305,7 @@ weeslack_command_register(struct t_gui_buffer *buffer, int argc, char **argv,
                         "https://slack.com/oauth/authorize?client_id=%s"
                         "&scope=client&redirect_uri=%s",
                         WEESLACK_OAUTH_CLIENT_ID,
-                        nothirdparty
-                            ? "http%%3A%%2F%%2Fnot.a.realhost%%2F"
-                            : "https%%3A%%2F%%2Fwee-slack.github.io%%2Fwee-slack%%2Foauth");
+                        redirect);
         weechat_printf(buffer,
                         "2) Select team → Authorize "
                         "(or request install at "
@@ -1344,9 +1343,16 @@ weeslack_command_register(struct t_gui_buffer *buffer, int argc, char **argv,
     {
         char code_enc[512];
         size_t i, j = 0;
-        for (i = 0; code[i] && j + 4 < sizeof(code_enc); i++)
+        for (i = 0; code[i]; i++)
         {
             unsigned char c = (unsigned char)code[i];
+            if (j + 3 >= sizeof(code_enc))
+            {
+                weechat_printf(buffer,
+                                "%sweeslack: OAuth code is too long",
+                                weechat_prefix("error"));
+                return;
+            }
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                 (c >= '0' && c <= '9') || c == '-' || c == '_' ||
                 c == '.' || c == '~')
@@ -1365,13 +1371,9 @@ weeslack_command_register(struct t_gui_buffer *buffer, int argc, char **argv,
                  "client_id=%s&client_secret=%s&redirect_uri=%s&code=%s",
                  WEESLACK_OAUTH_CLIENT_ID,
                  WEESLACK_OAUTH_CLIENT_SECRET,
-                 nothirdparty
-                     ? "http%3A%2F%2Fnot.a.realhost%2F"
-                     : "https%3A%2F%2Fwee-slack.github.io%2Fwee-slack%2Foauth",
+                 redirect,
                  code_enc);
     }
-
-    (void)redirect; /* encoded above */
 
     weechat_printf(buffer, "%sweeslack: exchanging OAuth code…",
                     weechat_prefix("network"));
