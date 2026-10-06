@@ -4010,7 +4010,7 @@ weeslack_nick_completion_cb(const void *pointer, void *data,
 }
 
 static const char *slack_emoji_shortcodes[] = {
-    "thumbsup", "thumbsdown", "heart", "fire", "rocket", "star",
+    "+1", "-1", "thumbsup", "thumbsdown", "heart", "fire", "rocket", "star",
     "clap", "wave", "smile", "laughing", "wink", "thinking_face",
     "neutral_face", "disappointed", "cry", "scream", "angry",
     "tada", "party_parrot", "thumbsup", "ok_hand", "v",
@@ -4029,7 +4029,8 @@ weeslack_emoji_completion_add_cb(const char *name, const char *unicode,
                                  void *data)
 {
     struct t_gui_completion *completion = data;
-    char buf[80];
+    char *buf;
+    size_t len;
 
     (void)unicode;
     if (!name || !name[0] || !completion)
@@ -4037,8 +4038,13 @@ weeslack_emoji_completion_add_cb(const char *name, const char *unicode,
     /* Skip skin-tone compounds in tab completion (noisy). */
     if (strstr(name, "::"))
         return;
-    snprintf(buf, sizeof(buf), ":%s:", name);
+    len = strlen(name) + 3;
+    buf = calloc(len, 1);
+    if (!buf)
+        return;
+    snprintf(buf, len, ":%s:", name);
     weechat_completion_list_add(completion, buf, 0, WEECHAT_LIST_POS_SORT);
+    free(buf);
 }
 
 /*
@@ -4088,7 +4094,8 @@ weeslack_emoji_completion_cb(const void *pointer, void *data,
     (void) pointer;
     (void) data;
     (void) completion_item;
-    (void) buffer;
+    if (!completion)
+        return WEECHAT_RC_OK;
 
     if (slack_event_weemoji_count() > 0)
     {
@@ -4099,15 +4106,31 @@ weeslack_emoji_completion_cb(const void *pointer, void *data,
     {
         int i;
         for (i = 0; slack_emoji_shortcodes[i]; i++)
-        {
-            char buf[64];
-            snprintf(buf, sizeof(buf), ":%s:", slack_emoji_shortcodes[i]);
-            weechat_completion_list_add(completion, buf, 0,
-                                         WEECHAT_LIST_POS_SORT);
-        }
+            weeslack_emoji_completion_add_cb(slack_emoji_shortcodes[i], NULL,
+                                             completion);
     }
+    slack_event_custom_emoji_foreach(
+        weeslack_workspace_from_buffer(weeslack_cmd_buffer(buffer)),
+        weeslack_emoji_completion_add_cb, completion);
 
     return WEECHAT_RC_OK;
+}
+
+/* Normal message input: offer emoji only for a colon-prefixed word. */
+static int
+weeslack_emoji_input_completion_cb(const void *pointer, void *data,
+                                    const char *completion_item,
+                                    struct t_gui_buffer *buffer,
+                                    struct t_gui_completion *completion)
+{
+    const char *word;
+    if (!completion || !weeslack_buffer_is_ours(buffer))
+        return WEECHAT_RC_OK;
+    word = weechat_completion_get_string(completion, "base_word");
+    if (!word || word[0] != ':')
+        return WEECHAT_RC_OK;
+    return weeslack_emoji_completion_cb(pointer, data, completion_item,
+                                        buffer, completion);
 }
 
 static int
@@ -4758,7 +4781,7 @@ weeslack_complete_next_cb(const void *pointer, void *data,
 
     if (end <= start || (size_t)(end - start) >= sizeof(word))
         return WEECHAT_RC_OK;
-    if (input[start] == '@')
+    if ((start > 0 && input[start - 1] == ':') || input[start] == '@')
         return WEECHAT_RC_OK; /* already @-prefixed */
 
     memcpy(word, input + start, (size_t)(end - start));
@@ -5581,6 +5604,8 @@ weechat_plugin_init(struct t_weechat_plugin *plugin, int argc, char *argv[])
                              &weeslack_channel_completion_cb, NULL, NULL);
     weechat_hook_completion("slack_emoji", "Slack emoji completion (:shortcode:)",
                              &weeslack_emoji_completion_cb, NULL, NULL);
+    weechat_hook_completion("slack_emoji_input", "Emoji shortcodes in Slack messages",
+                             &weeslack_emoji_input_completion_cb, NULL, NULL);
     weechat_hook_completion("slack_usergroups", "Slack usergroup completion (@group)",
                              &weeslack_usergroup_completion_cb, NULL, NULL);
     weechat_hook_completion("slack_threads", "Slack thread completion",

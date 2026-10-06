@@ -95,6 +95,26 @@ slack_buffer_set_common_localvars(struct t_gui_buffer *buffer,
     if (workspace->id && workspace->id[0])
         weechat_buffer_set(buffer, "localvar_set_slack_workspace_id",
                            workspace->id);
+    /* Extend the user's default template only on Slack buffers. */
+    {
+        struct t_config_option *option =
+            weechat_config_get("weechat.completion.default_template");
+        const char *base = option ? weechat_config_string(option) : NULL;
+        const char *extra = "%(slack_emoji_input)";
+        size_t len;
+        char *template;
+        if (!base)
+            base = "%(nicks)";
+        len = strlen(base) + strlen(extra) + 2;
+        template = calloc(len, 1);
+        if (template)
+        {
+            snprintf(template, len, "%s%s%s", base, base[0] ? "|" : "", extra);
+            weechat_buffer_set(buffer, "localvar_set_completion_default_template",
+                               template);
+            free(template);
+        }
+    }
     /* Keep distinct from python wee-slack (script_name=slack / python.slack.*) */
     weechat_buffer_set(buffer, "localvar_set_no_python_slack", "1");
 }

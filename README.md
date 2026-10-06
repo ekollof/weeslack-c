@@ -180,6 +180,11 @@ These are registered WeeChat commands that **forward to** `/cslack <name> …`.
 They only run on `weeslack` buffers; elsewhere they print a short error.
 Args and completions match the corresponding `/cslack` subcommand.
 
+In Slack message input, type an emoji shortcode prefix such as `:+`, `:thumb`
+or `:smil` and press Tab to complete it to `:+1:`, `:thumbsup:`, or `:smile:`.
+Repeated Tab cycles through matching names. Completion includes standard emoji
+and custom emoji from the current workspace (including aliases).
+
 | Alias | Same as | Notes |
 |-------|---------|--------|
 | `/upload <file>` | `/cslack upload` | `~` / `~/` expanded; spaces in path OK |

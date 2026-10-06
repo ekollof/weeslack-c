@@ -450,6 +450,19 @@ slack_event_weemoji_foreach(void (*cb)(const char *name, const char *unicode,
     }
 }
 
+void
+slack_event_custom_emoji_foreach(struct t_weeslack_workspace *workspace,
+                                void (*cb)(const char *name, const char *value,
+                                           void *data), void *data)
+{
+    struct t_slack_custom_emoji *emoji;
+    if (!workspace || !cb)
+        return;
+    for (emoji = slack_custom_emoji_list; emoji; emoji = emoji->next)
+        if (emoji->workspace == workspace)
+            cb(emoji->name, emoji->value, data);
+}
+
 static void
 slack_custom_emoji_clear_workspace(struct t_weeslack_workspace *workspace)
 {

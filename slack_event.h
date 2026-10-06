@@ -111,6 +111,10 @@ extern void slack_event_weemoji_foreach(void (*cb)(const char *name,
                                                    const char *unicode,
                                                    void *data),
                                        void *data);
+/* Visit custom emoji names and aliases belonging to this workspace. */
+extern void slack_event_custom_emoji_foreach(
+    struct t_weeslack_workspace *workspace,
+    void (*cb)(const char *name, const char *value, void *data), void *data);
 extern void slack_event_upload_file(struct t_weeslack_workspace *workspace,
                                      const char *channel_id,
                                      const char *file_path,
