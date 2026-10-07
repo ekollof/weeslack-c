@@ -10351,6 +10351,20 @@ slack_event_hist_gate_done_one(struct t_slack_hist_gate *gate)
         slack_event_history_phase2_print(gate);
 }
 
+/* Keep saved attachments discoverable without adding a new notification. */
+static void
+slack_event_download_show_path(struct t_gui_buffer *buffer, const char *path)
+{
+    if (!path || !path[0])
+        return;
+    /* An asynchronous download can outlive the originating channel buffer. */
+    if (buffer && !slack_buffer_search(buffer))
+        buffer = NULL;
+    weechat_printf_date_tags(buffer, 0, "notify_none,no_highlight",
+                            "%sweeslack: saved attachment: %s",
+                            weechat_prefix("network"), path);
+}
+
 static void
 slack_event_download_done(void *user_data, int ok, long http_code)
 {
@@ -10364,13 +10378,9 @@ slack_event_download_done(void *user_data, int ok, long http_code)
 
     if (ok)
     {
-        if (!ctx->quiet)
-        {
-            weechat_printf(ctx->buffer ? ctx->buffer : NULL,
-                            "%sweeslack: downloaded %s",
-                            weechat_prefix("network"),
-                            ctx->path ? ctx->path : "?");
-        }
+        /* History prep reports paths when its messages are painted later. */
+        if (!ctx->hist_gate)
+            slack_event_download_show_path(ctx->buffer, ctx->path);
         /* Kitty preview only after local file exists (Slack needs auth). */
         if (!ctx->skip_icat)
             slack_event_try_icat_preview(ctx->buffer, ctx->path, ctx->mimetype);
@@ -10794,6 +10804,8 @@ slack_event_download_file_ex(struct t_weeslack_workspace *workspace,
                 if (stat(existing, &st) == 0 && S_ISREG(st.st_mode) &&
                     st.st_size > 0)
                 {
+                    if (!hist_gate)
+                        slack_event_download_show_path(buffer, existing);
                     if (!skip_icat)
                         slack_event_try_icat_preview(buffer, existing,
                                                       mimetype);
@@ -10810,6 +10822,8 @@ slack_event_download_file_ex(struct t_weeslack_workspace *workspace,
     }
     else if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
     {
+        if (!hist_gate)
+            slack_event_download_show_path(buffer, path);
         if (!skip_icat)
             slack_event_try_icat_preview(buffer, path, mimetype);
         if (hist_gate && !skip_icat)
