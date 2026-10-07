@@ -115,6 +115,10 @@ extern void slack_event_weemoji_foreach(void (*cb)(const char *name,
 extern void slack_event_custom_emoji_foreach(
     struct t_weeslack_workspace *workspace,
     void (*cb)(const char *name, const char *value, void *data), void *data);
+/* Attachment line/preview tags and mouse opening (caller frees the tag). */
+extern char *slack_event_file_tag(const char *path);
+extern int slack_event_open_file_from_tags(struct t_gui_buffer *buffer,
+                                           const char *tags);
 extern void slack_event_upload_file(struct t_weeslack_workspace *workspace,
                                      const char *channel_id,
                                      const char *file_path,

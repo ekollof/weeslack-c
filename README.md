@@ -392,3 +392,8 @@ TODO.md                 Feature parity checklist
 ## License
 
 BSD 2-Clause. See [LICENSE](LICENSE) for details.
+
+With WeeChat mouse mode enabled, left-click a saved-attachment path line to
+open it with `xdg-open`. Clicking an icat preview does the same when the script
+has the [clickable-preview patch](tools/icat-clickable.patch) applied; see
+[setup and restart notes](tools/README.md#clickable-icat-previews).

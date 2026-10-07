@@ -10351,6 +10351,120 @@ slack_event_hist_gate_done_one(struct t_slack_hist_gate *gate)
         slack_event_history_phase2_print(gate);
 }
 
+char *
+slack_event_file_tag(const char *path)
+{
+    const char *prefix = "weeslack_file_";
+    size_t len, offset;
+    char *tag;
+    if (!path || path[0] != '/')
+        return NULL;
+    len = strlen(path);
+    if (len > 4096)
+        return NULL;
+    offset = strlen(prefix);
+    tag = calloc(offset + len * 2 + 1, 1);
+    if (!tag)
+        return NULL;
+    memcpy(tag, prefix, offset);
+    for (size_t i = 0; i < len; i++)
+    {
+        unsigned char c = (unsigned char)path[i];
+        tag[offset + i * 2] = "0123456789abcdef"[c >> 4];
+        tag[offset + i * 2 + 1] = "0123456789abcdef"[c & 15];
+    }
+    return tag;
+}
+
+static int
+slack_event_open_file_done(const void *pointer, void *data,
+                           const char *command, int return_code,
+                           const char *out, const char *err)
+{
+    (void)pointer; (void)data; (void)command; (void)out; (void)err;
+    if (return_code == WEECHAT_HOOK_PROCESS_ERROR || return_code > 0)
+        weechat_printf(NULL, "%sweeslack: xdg-open failed (%d)",
+                        weechat_prefix("error"), return_code);
+    return WEECHAT_RC_OK;
+}
+
+int
+slack_event_open_file_from_tags(struct t_gui_buffer *buffer, const char *tags)
+{
+    const char *entry = tags;
+    const char *prefix = "weeslack_file_";
+    size_t prefix_len = strlen(prefix);
+    if (!tags)
+        return 0;
+    while (*entry)
+    {
+        size_t len = strcspn(entry, ",");
+        if (len > prefix_len && strncmp(entry, prefix, prefix_len) == 0)
+        {
+            size_t bytes = (len - prefix_len) / 2;
+            char *path;
+            struct stat st;
+            struct t_hashtable *options;
+            struct t_hook *hook;
+            if ((len - prefix_len) % 2 || bytes > 4096)
+                return 1;
+            path = calloc(bytes + 1, 1);
+            if (!path)
+                return 1;
+            for (size_t i = 0; i < bytes; i++)
+            {
+                unsigned char value = 0;
+                for (size_t digit = 0; digit < 2; digit++)
+                {
+                    char c = entry[prefix_len + i * 2 + digit];
+                    int n = c >= '0' && c <= '9' ? c - '0' :
+                        c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+                    if (n < 0)
+                    {
+                        free(path);
+                        return 1;
+                    }
+                    value = (unsigned char)(value * 16 + n);
+                }
+                if (!value)
+                {
+                    free(path);
+                    return 1;
+                }
+                path[i] = (char)value;
+            }
+            if (path[0] != '/' || stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+            {
+                weechat_printf(buffer, "%sweeslack: attachment file is unavailable",
+                                weechat_prefix("error"));
+                free(path);
+                return 1;
+            }
+            options = weechat_hashtable_new(8, WEECHAT_HASHTABLE_STRING,
+                                            WEECHAT_HASHTABLE_STRING, NULL, NULL);
+            if (!options)
+            {
+                free(path);
+                return 1;
+            }
+            /* Explicit argv keeps spaces and shell characters literal. */
+            weechat_hashtable_set(options, "arg1", path);
+            hook = weechat_hook_process_hashtable("xdg-open", options, 30000,
+                            slack_event_open_file_done, NULL, NULL);
+            weechat_hashtable_free(options);
+            free(path);
+            if (!hook)
+                weechat_printf(buffer, "%sweeslack: could not start xdg-open",
+                                weechat_prefix("error"));
+            return 1;
+        }
+        entry += len;
+        if (*entry == ',')
+            entry++;
+    }
+    return 0;
+}
+
 /* Keep saved attachments discoverable without adding a new notification. */
 static void
 slack_event_download_show_path(struct t_gui_buffer *buffer, const char *path)
@@ -10360,9 +10474,22 @@ slack_event_download_show_path(struct t_gui_buffer *buffer, const char *path)
     /* An asynchronous download can outlive the originating channel buffer. */
     if (buffer && !slack_buffer_search(buffer))
         buffer = NULL;
-    weechat_printf_date_tags(buffer, 0, "notify_none,no_highlight",
-                            "%sweeslack: saved attachment: %s",
-                            weechat_prefix("network"), path);
+    {
+        char *file_tag = slack_event_file_tag(path);
+        char *tags = NULL;
+        if (file_tag)
+        {
+            size_t len = strlen(file_tag) + sizeof("notify_none,no_highlight,");
+            tags = calloc(len, 1);
+            if (tags)
+                snprintf(tags, len, "notify_none,no_highlight,%s", file_tag);
+        }
+        weechat_printf_date_tags(buffer, 0, tags ? tags : "notify_none,no_highlight",
+                                "%sweeslack: saved attachment: %s",
+                                weechat_prefix("network"), path);
+        free(tags);
+        free(file_tag);
+    }
 }
 
 static void

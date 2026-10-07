@@ -5248,6 +5248,10 @@ weeslack_line_event_cb(const void *pointer, void *data,
     if (!buf)
         return WEECHAT_RC_OK;
 
+    if (strcmp(action, "auto") == 0 && weeslack_buffer_is_ours(buf) &&
+        slack_event_open_file_from_tags(buf, tags))
+        return WEECHAT_RC_OK;
+
     tags_copy = strdup(tags);
     if (!tags_copy)
         return WEECHAT_RC_OK;

@@ -68,3 +68,20 @@ Client writes one line, then shuts down write side; server replies with one
 line and closes. Expression forms: `${...}` eval, or `/command`.
 
 See script headers in `weechat_debug_socket.py` for details.
+
+## Clickable icat previews
+
+`icat-clickable.patch` adds local-file tags to the placeholder/art rows printed
+by the locally modified `icat.py`. The weeslack mouse handler opens those rows
+(and saved-attachment path lines) with `xdg-open` on left-click. Paths are passed
+as a single process argument, without a shell.
+
+Apply the patch to the installed script if it is not already patched:
+
+```sh
+patch ~/.local/share/weechat/python/icat.py < tools/icat-clickable.patch
+```
+
+Restart WeeChat to activate the updated Python script. Avoid Python reload on
+Python 3.14; see the safety rules above. Already-rendered rows do not gain tags;
+newly rendered previews are clickable once the patched script is running.
