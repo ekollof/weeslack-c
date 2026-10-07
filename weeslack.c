@@ -5209,7 +5209,9 @@ weeslack_line_event_cb(const void *pointer, void *data,
 
     if (signal)
     {
-        if (strstr(signal, "delete"))
+        if (strstr(signal, "open_file"))
+            action = "file";
+        else if (strstr(signal, "delete"))
             action = "delete";
         else if (strstr(signal, "linkarchive"))
             action = "linkarchive";
@@ -5248,8 +5250,10 @@ weeslack_line_event_cb(const void *pointer, void *data,
     if (!buf)
         return WEECHAT_RC_OK;
 
-    if (strcmp(action, "auto") == 0 && weeslack_buffer_is_ours(buf) &&
-        slack_event_open_file_from_tags(buf, tags))
+    if ((strcmp(action, "auto") == 0 || strcmp(action, "file") == 0) &&
+        weeslack_buffer_is_ours(buf) && slack_event_open_file_from_tags(buf, tags))
+        return WEECHAT_RC_OK;
+    if (strcmp(action, "file") == 0)
         return WEECHAT_RC_OK;
 
     tags_copy = strdup(tags);
@@ -5660,6 +5664,8 @@ weechat_plugin_init(struct t_weechat_plugin *plugin, int argc, char *argv[])
 
     /* Cursor / mouse line actions (wee-slack parity) */
     {
+        weechat_hook_hsignal("weeslack_open_file",
+                              &weeslack_line_event_cb, NULL, NULL);
         weechat_hook_hsignal("weeslack_mouse",
                               &weeslack_line_event_cb, NULL, NULL);
         weechat_hook_hsignal("weeslack_cursor_delete",
@@ -5682,6 +5688,8 @@ weechat_plugin_init(struct t_weechat_plugin *plugin, int argc, char *argv[])
             if (keys)
             {
                 weechat_hashtable_set(keys, "__quiet", "1");
+                weechat_hashtable_set(keys, "@chat(weeslack.*):button1",
+                                       "hsignal:weeslack_open_file");
                 weechat_hashtable_set(keys, "@chat(weeslack.*):button2",
                                        "hsignal:weeslack_mouse");
                 weechat_key_bind("mouse", keys);
