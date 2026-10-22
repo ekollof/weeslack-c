@@ -270,7 +270,7 @@ File: `weeslack.conf` (WeeChat options under `weeslack.*`).
 | `look.background_load_all_history` | Queue history after quiet (default **off**) |
 | `look.background_history_max` | Cap channels for background history (default 40) |
 | `look.history_fetch_count` | Messages per history page |
-| `look.history_max_pages` | Max history pages per channel load (default 5) |
+| `look.history_max_pages` | Max history pages per lazy focus (default 1). Catch-up backfill pages further until the gap is filled |
 | `look.members_max_pages` | Members pages (default 3; **0 = unlimited**; soft max 500) |
 | `look.slack_timeout` | HTTP/libcurl timeout ms (default 30000) |
 | `look.debug_level` | With `debug_mode`: 1–5 (RTM lines at level 3) |

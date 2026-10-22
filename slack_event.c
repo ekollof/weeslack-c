@@ -4691,6 +4691,44 @@ slack_event_history_drop_before_floor(struct json_object **msgs, int count)
     return keep;
 }
 
+/*
+ * Cache tip vs. what the buffer actually holds.
+ *
+ * Live messages are written through to LMDB the moment they arrive, so the
+ * newest cached ts can be a message this session already printed live (and
+ * possibly never fetched the backlog before it). Anchoring catch-up on that
+ * ts skips everything between the last pre-session message and the first
+ * live one — the "history playback is missing this morning" gap.
+ *
+ * Return the newest cached ts that is not already in the in-memory message
+ * list (live print or earlier paint). msgs is oldest-first. Returns 0 when
+ * every cached message is already displayed (caller falls back to the day
+ * floor / newest page).
+ */
+static int
+slack_event_history_unseen_tip(struct t_slack_channel *channel,
+                                struct json_object **msgs, int count,
+                                char **out_ts)
+{
+    int i;
+
+    if (!channel || !msgs || count <= 0 || !out_ts)
+        return 0;
+    for (i = count - 1; i >= 0; i--)
+    {
+        const char *ts = slack_event_history_msg_ts_str(msgs[i]);
+
+        if (!ts || !ts[0])
+            continue;
+        if (slack_message_search(channel->messages, slack_ts_new(ts)))
+            continue;
+        free(*out_ts);
+        *out_ts = strdup(ts);
+        return *out_ts != NULL;
+    }
+    return 0;
+}
+
 struct t_slack_history_ctx
 {
     struct t_slack_channel *channel;
@@ -4706,6 +4744,13 @@ struct t_slack_history_ctx
      */
     int catchup_only;
     int truncated;
+    /*
+     * oldest= boundary of a catch-up request. Pagination must keep going
+     * until a page reaches it: conversations.history returns newest-first,
+     * so one page can leave an older backlog hole that the advancing cache
+     * tip would never revisit.
+     */
+    char gap_oldest[64];
     /* retained message objects (json_object_get) until flush */
     struct json_object **msgs;
     int msg_count;
@@ -5157,6 +5202,62 @@ slack_event_history_flush(struct t_weeslack_workspace *workspace,
     }
 
     /*
+     * Catch-up can return messages that belong *before* lines already on
+     * screen: the LMDB seed paints the cached (live) tail first, or live
+     * traffic prints while a multi-page backlog fetch is in flight. WeeChat
+     * prints in call order, so appending would put older lines after newer
+     * ones. Once the gap is in the cache, repaint oldest→newest instead.
+     */
+    if (!ctx->dig_older && ctx->gap_oldest[0] &&
+        ctx->msg_count > 0 && channel && channel->buffer &&
+        channel->last_message_ts && channel->last_message_ts[0] &&
+        slack_cache_ready(workspace))
+    {
+        const char *newest = slack_event_history_msg_ts_str(
+            ctx->msgs[ctx->msg_count - 1]);
+        int any_new = 0;
+
+        for (i = 0; i < ctx->msg_count; i++)
+        {
+            const char *ts = slack_event_history_msg_ts_str(ctx->msgs[i]);
+
+            if (!ts || !ts[0])
+                continue;
+            if (!slack_message_search(channel->messages, slack_ts_new(ts)))
+            {
+                any_new = 1;
+                break;
+            }
+        }
+
+        if (any_new && newest && newest[0] &&
+            slack_ts_cmp(slack_ts_new(newest),
+                         slack_ts_new(channel->last_message_ts)) < 0)
+        {
+            /* Write-through any rows the page callback did not put yet. */
+            for (i = 0; i < ctx->msg_count; i++)
+            {
+                if (ctx->msgs[i] && channel->id)
+                    slack_cache_put_message(workspace, channel->id,
+                                             ctx->msgs[i]);
+            }
+            slack_event_history_repaint_from_cache(workspace, channel,
+                                                    ctx->allow_downloads, 0);
+            if (ctx->truncated && channel->buffer)
+            {
+                weechat_printf(channel->buffer,
+                                "%s--- more history available on Slack ---%s",
+                                weechat_prefix("network"),
+                                weechat_color("reset"));
+            }
+            channel->history_state = 3;
+            channel->history_retries = 0;
+            slack_event_history_ctx_free(ctx);
+            return;
+        }
+    }
+
+    /*
      * API pages / catch-up: either text-only (background) or batched
      * prep + immediate /icat (same path as cache seed) so previews stay
      * under each [file] in chronological order.
@@ -5309,6 +5410,14 @@ slack_event_history_request(struct t_weeslack_workspace *workspace,
     else if (oldest_n[0])
         oldest = oldest_n;
 
+    /*
+     * Remember the catch-up boundary so the response callback can keep
+     * paging until this ts is reached (see gap_oldest). Only the first
+     * request carries oldest=; later pages use a cursor.
+     */
+    if (oldest && oldest[0] && !ctx->gap_oldest[0])
+        snprintf(ctx->gap_oldest, sizeof(ctx->gap_oldest), "%s", oldest);
+
     if (ctx->is_replies)
     {
         method = "conversations.replies";
@@ -5371,7 +5480,7 @@ slack_event_history_cb(struct t_weeslack_workspace *workspace,
     struct t_slack_history_ctx *ctx = user_data;
     struct t_slack_channel *channel;
     const char *api_name;
-    struct json_object *json, *messages_obj;
+    struct json_object *json, *messages_obj = NULL;
     const char *next_cursor = NULL;
     int has_more = 0;
 
@@ -5430,6 +5539,8 @@ slack_event_history_cb(struct t_weeslack_workspace *workspace,
              strcmp(err, "invalid_ts_latest") == 0))
         {
             ctx->catchup_only = 0;
+            /* Retry is an unbounded newest page: no gap boundary to chase. */
+            ctx->gap_oldest[0] = '\0';
             json_object_put(json);
             if (slack_event_history_request(workspace, ctx, NULL, NULL, NULL))
                 return;
@@ -5523,6 +5634,32 @@ slack_event_history_cb(struct t_weeslack_workspace *workspace,
             return;
         }
 
+        /*
+         * Catch-up paging: conversations.history is newest-first, so keep
+         * walking older pages until the page reaches the oldest= boundary.
+         * Stopping after one page leaves the older half of the backlog in a
+         * hole that the advancing cache tip can never revisit.
+         */
+        if (ctx->gap_oldest[0] && !ctx->is_replies && messages_obj)
+        {
+            int mcount = json_object_array_length(messages_obj);
+
+            if (mcount > 0)
+            {
+                const char *page_oldest = slack_event_history_msg_ts_str(
+                    json_object_array_get_idx(messages_obj, mcount - 1));
+
+                if (page_oldest && page_oldest[0] &&
+                    slack_ts_cmp(slack_ts_new(page_oldest),
+                                 slack_ts_new(ctx->gap_oldest)) <= 0)
+                {
+                    json_object_put(json);
+                    slack_event_history_flush(workspace, ctx);
+                    return;
+                }
+            }
+        }
+
         latest_buf[0] = '\0';
         /* Prefer cursor; fall back to oldest message ts as latest= for older
          * responses that only set has_more. */
@@ -5550,6 +5687,19 @@ slack_event_history_cb(struct t_weeslack_workspace *workspace,
         {
             int max_pages = ctx->max_pages > 0 ? ctx->max_pages
                                               : slack_event_history_max_pages();
+
+            /*
+             * A catch-up with oldest= must actually reach that boundary.
+             * Allow it to page up to the soft cap; the slow queue paces the
+             * requests, and gap_oldest stops it as soon as we get there.
+             * Channels are day-capped, so this is bounded; DMs keep the
+             * configured page count (their anchor can be months old).
+             * Background history (allow_downloads=0) stays one page.
+             */
+            if (ctx->gap_oldest[0] && ctx->allow_downloads &&
+                slack_event_history_use_day_cap(ctx->channel) &&
+                max_pages < SLACK_HISTORY_MAX_PAGES_SOFT)
+                max_pages = SLACK_HISTORY_MAX_PAGES_SOFT;
 
             if ((page_cursor || page_latest) && ctx->page < max_pages)
             {
@@ -6005,6 +6155,22 @@ slack_event_history_start(struct t_weeslack_workspace *workspace,
                 free(min_ts);
                 min_ts = (mts && mts[0]) ? strdup(mts) : NULL;
             }
+        }
+        /*
+         * Live messages are written to LMDB immediately, so the newest
+         * cached ts may be a message this session already printed live
+         * (possibly the first one after an offline gap). Catch-up must be
+         * anchored on the newest cached message the buffer has not shown
+         * yet, otherwise everything before that live message is skipped and
+         * the gap is never fetched again.
+         */
+        if (!dig_older && cached_n > 0 && cached &&
+            !slack_event_history_unseen_tip(channel, cached, cached_n,
+                                             &max_ts))
+        {
+            /* Whole window already displayed: use a fresh newest page. */
+            free(max_ts);
+            max_ts = NULL;
         }
         if (cached_n > 0 && cached)
         {

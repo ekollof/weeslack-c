@@ -3763,6 +3763,8 @@ weeslack_config_init(void)
         "history_max_pages", "integer",
         "Max conversations.history pages on lazy focus (each page = "
         "history_fetch_count messages). Default 1 (rate-limit safe). "
+        "Catch-up paging continues past this until the missed gap is filled "
+        "(channels, day-capped). "
         "/cslack loadhistory always fetches at least 10 pages (up to 20). "
         "Background history always uses 1 page",
         NULL, 1, 20, "1", NULL, 0,
