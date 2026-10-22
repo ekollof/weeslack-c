@@ -25,6 +25,17 @@ enum
     SLACK_CACHE_DEFAULT_LIM = 200
 };
 
+/*
+ * Bump when the meaning of cached message rows changes. The cache is only a
+ * local speed-up, so an older layout is dropped once instead of trusted.
+ *
+ * v2: history catch-up anchors on the last written-through/fetched window.
+ *     Caches from v1 could contain holes (live messages advanced the tip past
+ *     an unfetched backlog) that the fixed anchor can no longer detect.
+ */
+#define SLACK_CACHE_FORMAT "2"
+static const char slack_cache_format_key[] = "\1format";
+
 struct t_slack_cache
 {
     MDB_env *env;
@@ -36,6 +47,39 @@ struct t_slack_cache
 };
 
 /* ---- helpers ---- */
+
+/*
+ * Ensure the message DBI was written by this format. A mismatched (or
+ * missing) marker empties the rows so history starts from a contiguous
+ * window instead of inheriting holes from an older anchoring scheme.
+ * Returns 1 on success.
+ */
+static int
+slack_cache_format_sync(MDB_txn *txn, MDB_dbi dbi)
+{
+    MDB_val k, v;
+    char buf[16];
+    size_t n;
+
+    k.mv_data = (void *)slack_cache_format_key;
+    k.mv_size = sizeof(slack_cache_format_key) - 1;
+
+    if (mdb_get(txn, dbi, &k, &v) == 0 && v.mv_data && v.mv_size > 0)
+    {
+        n = v.mv_size < sizeof(buf) - 1 ? v.mv_size : sizeof(buf) - 1;
+        memcpy(buf, v.mv_data, n);
+        buf[n] = '\0';
+        if (strcmp(buf, SLACK_CACHE_FORMAT) == 0)
+            return 1;
+    }
+
+    if (mdb_drop(txn, dbi, 0) != 0)
+        return 0;
+
+    v.mv_data = (void *)SLACK_CACHE_FORMAT;
+    v.mv_size = strlen(SLACK_CACHE_FORMAT);
+    return mdb_put(txn, dbi, &k, &v, 0) == 0;
+}
 
 static const char *
 slack_cache_team_key(struct t_weeslack_workspace *ws)
@@ -186,6 +230,8 @@ slack_cache_open(struct t_weeslack_workspace *workspace)
     /* Default DBI keeps phase-1 message keys. */
     rc = mdb_dbi_open(txn, NULL, 0, &c->dbi_msg);
     if (rc != 0)
+        goto fail_txn;
+    if (!slack_cache_format_sync(txn, c->dbi_msg))
         goto fail_txn;
     rc = mdb_dbi_open(txn, "user", MDB_CREATE, &c->dbi_user);
     if (rc != 0)
