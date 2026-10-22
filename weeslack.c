@@ -3819,8 +3819,9 @@ weeslack_config_init(void)
     weeslack_config.slack_timeout = weechat_config_new_option(
         weeslack_config.file, weeslack_config.section_look,
         "slack_timeout", "integer",
-        "Timeout in milliseconds for Slack HTTP (libcurl multi) and "
-        "binary upload/download (min effective 5000)",
+        "Timeout in milliseconds for Slack Web API calls (libcurl multi). "
+        "File upload/download use a 10-minute deadline instead so large "
+        "attachments are not aborted mid-transfer (min effective 5000)",
         NULL, 5000, 600000, "30000", NULL, 0,
         NULL, NULL, NULL,
         NULL, NULL, NULL,

@@ -44,7 +44,13 @@ enum
     SLACK_HTTP_API_HDRS_INIT     = 1024,
     SLACK_HTTP_API_HDRS_MAX      = 256 * 1024,
     SLACK_HTTP_CURL_TIMER_MS     = 50,
-    SLACK_HTTP_TIMEOUT_FALLBACK_MS = 30000
+    SLACK_HTTP_TIMEOUT_FALLBACK_MS = 30000,
+    /*
+     * look.slack_timeout is an API deadline. File PUT/GET can be tens of MB
+     * and must not be aborted at 30s (partial files are deleted), so they
+     * get a generous total deadline; slow-speed abort still catches stalls.
+     */
+    SLACK_HTTP_FILE_TIMEOUT_MS   = 600000
 };
 
 static_assert(SLACK_HTTP_MAX_CONCURRENT >= 1, "need at least one concurrent slot");
@@ -59,6 +65,8 @@ static_assert(SLACK_HTTP_API_RESP_MAX >= SLACK_HTTP_API_RESP_INIT,
               "API body cap must cover initial allocation");
 static_assert(SLACK_HTTP_TIMEOUT_FALLBACK_MS >= 5000,
               "fallback HTTP timeout should be at least 5s");
+static_assert(SLACK_HTTP_FILE_TIMEOUT_MS >= SLACK_HTTP_TIMEOUT_FALLBACK_MS,
+              "file transfers must outlive the API deadline");
 
 static int g_inflight = 0;
 static time_t g_cooldown_until = 0;
@@ -1707,7 +1715,6 @@ slack_http_curl_put_file_ws(struct t_weeslack_workspace *ws,
     struct t_slack_curl_xfer *x;
     struct stat st;
     FILE *fp;
-    int timeout_ms;
     int rc;
 
     if (!url || !url[0] || !file_path || !file_path[0] || !callback)
@@ -1747,10 +1754,6 @@ slack_http_curl_put_file_ws(struct t_weeslack_workspace *ws,
         return 0;
     }
 
-    timeout_ms = weechat_config_integer(weeslack_config.slack_timeout);
-    if (timeout_ms < 5000)
-        timeout_ms = 60000; /* uploads: allow longer than default API fallback */
-
     curl_easy_setopt(x->easy, CURLOPT_URL, x->url);
     /* Slack getUploadURLExternal: HTTP POST raw body (was curl -X POST -T). */
     curl_easy_setopt(x->easy, CURLOPT_UPLOAD, 1L);
@@ -1760,7 +1763,8 @@ slack_http_curl_put_file_ws(struct t_weeslack_workspace *ws,
     curl_easy_setopt(x->easy, CURLOPT_ERRORBUFFER, x->errbuf);
     curl_easy_setopt(x->easy, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(x->easy, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(x->easy, CURLOPT_TIMEOUT_MS, (long)timeout_ms);
+    curl_easy_setopt(x->easy, CURLOPT_TIMEOUT_MS,
+                     (long)SLACK_HTTP_FILE_TIMEOUT_MS);
     curl_easy_setopt(x->easy, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
     curl_easy_setopt(x->easy, CURLOPT_LOW_SPEED_LIMIT, 100L);
     curl_easy_setopt(x->easy, CURLOPT_LOW_SPEED_TIME, 60L);
@@ -1839,7 +1843,6 @@ slack_http_curl_get_file_ws(struct t_weeslack_workspace *ws,
     FILE *fp;
     char dir[640];
     char *slash;
-    int timeout_ms;
     struct curl_slist *hdr = NULL;
     int rc;
 
@@ -1889,17 +1892,14 @@ slack_http_curl_get_file_ws(struct t_weeslack_workspace *ws,
         return 0;
     }
 
-    timeout_ms = weechat_config_integer(weeslack_config.slack_timeout);
-    if (timeout_ms < 5000)
-        timeout_ms = SLACK_HTTP_TIMEOUT_FALLBACK_MS;
-
     curl_easy_setopt(x->easy, CURLOPT_URL, x->url);
     curl_easy_setopt(x->easy, CURLOPT_WRITEDATA, x);
     curl_easy_setopt(x->easy, CURLOPT_WRITEFUNCTION, slack_http_file_write_cb);
     curl_easy_setopt(x->easy, CURLOPT_ERRORBUFFER, x->errbuf);
     curl_easy_setopt(x->easy, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(x->easy, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(x->easy, CURLOPT_TIMEOUT_MS, (long)timeout_ms);
+    curl_easy_setopt(x->easy, CURLOPT_TIMEOUT_MS,
+                     (long)SLACK_HTTP_FILE_TIMEOUT_MS);
     curl_easy_setopt(x->easy, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
     curl_easy_setopt(x->easy, CURLOPT_LOW_SPEED_LIMIT, 100L);
     curl_easy_setopt(x->easy, CURLOPT_LOW_SPEED_TIME, 30L);

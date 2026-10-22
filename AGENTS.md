@@ -135,7 +135,8 @@ active when the buffer plugin is `weeslack` (error elsewhere). Full tables in
 - Buffers set `localvar_slack_workspace_id`; commands resolve via `weeslack_workspace_from_buffer`  
 - `look.debug_mode` / `look.record_events` — debug buffer + RTM JSONL log  
 - `look.background_load_all_history` — opt-in post-quiet history queue (default off)  
-- `look.slack_timeout` — HTTP/libcurl timeout ms (default 30000)  
+- `look.slack_timeout` — Web API timeout ms (default 30000); file PUT/GET
+  use a fixed 10-minute deadline  
 - `look.auto_open_threads` — `off` / `subscribed` / `all` (default off)  
 - `look.leave_channel_on_buffer_close` — remote leave when closing buffer (default off)  
 - `look.show_buflist_presence` — DM short_name `+nick` when peer active  

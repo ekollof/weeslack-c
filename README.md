@@ -272,7 +272,7 @@ File: `weeslack.conf` (WeeChat options under `weeslack.*`).
 | `look.history_fetch_count` | Messages per history page |
 | `look.history_max_pages` | Max history pages per lazy focus (default 1). Catch-up backfill pages further until the gap is filled |
 | `look.members_max_pages` | Members pages (default 3; **0 = unlimited**; soft max 500) |
-| `look.slack_timeout` | HTTP/libcurl timeout ms (default 30000) |
+| `look.slack_timeout` | Web API timeout ms (default 30000); file transfers get 10 min |
 | `look.debug_level` | With `debug_mode`: 1–5 (RTM lines at level 3) |
 | `look.emoji_render_mode` | emoji / shortcodes / text |
 | `look.thread_messages_in_channel` | Show thread replies in parent |
