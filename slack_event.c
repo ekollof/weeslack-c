@@ -10941,6 +10941,65 @@ slack_event_open_file_done(const void *pointer, void *data,
     return WEECHAT_RC_OK;
 }
 
+/*
+ * icat tags its preview lines with the image path it was handed, which for
+ * videos is the generated <video>.frame-<mtime>-<size>.png. Clicking that
+ * preview should open the video, not the thumbnail. Returns a newly
+ * allocated video path when `path` is one of our thumbnails and the source
+ * exists, else NULL.
+ */
+static char *
+slack_event_video_from_thumb_path(const char *path)
+{
+    const char *p, *last = NULL;
+    char *video;
+    size_t vlen;
+    struct stat st;
+
+    if (!path || path[0] != '/')
+        return NULL;
+
+    for (p = strstr(path, ".frame"); p; p = strstr(p + 1, ".frame"))
+        last = p;
+    if (!last)
+        return NULL;
+
+    /* Legacy `.frame.png`, or `.frame-<mtime>-<size>.png`. */
+    if (strcmp(last, ".frame.png") != 0)
+    {
+        const char *q = last + strlen(".frame-");
+
+        if (*q < '0' || *q > '9')
+            return NULL;
+        while (*q >= '0' && *q <= '9')
+            q++;
+        if (*q != '-')
+            return NULL;
+        q++;
+        if (*q < '0' || *q > '9')
+            return NULL;
+        while (*q >= '0' && *q <= '9')
+            q++;
+        if (strcmp(q, ".png") != 0)
+            return NULL;
+    }
+
+    vlen = (size_t)(last - path);
+    if (vlen == 0)
+        return NULL;
+    video = malloc(vlen + 1);
+    if (!video)
+        return NULL;
+    memcpy(video, path, vlen);
+    video[vlen] = '\0';
+    if (stat(video, &st) != 0 || !S_ISREG(st.st_mode))
+    {
+        free(video);
+        return NULL;
+    }
+    return video;
+}
+
 int
 slack_event_open_file_from_tags(struct t_gui_buffer *buffer, const char *tags)
 {
@@ -10985,6 +11044,16 @@ slack_event_open_file_from_tags(struct t_gui_buffer *buffer, const char *tags)
                     return 1;
                 }
                 path[i] = (char)value;
+            }
+            if (path[0] == '/')
+            {
+                char *video = slack_event_video_from_thumb_path(path);
+
+                if (video)
+                {
+                    free(path);
+                    path = video;
+                }
             }
             if (path[0] != '/' || stat(path, &st) != 0 || !S_ISREG(st.st_mode))
             {
