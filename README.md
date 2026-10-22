@@ -303,6 +303,11 @@ weechat-icat script is loaded (`/icat` registered), image files trigger:
 ```
 
 If `/icat` is missing, previews are skipped (one-time warning; no spam).
+Downloaded videos get a first-frame thumbnail (`<file>.frame.png`, extracted
+with `ffmpeg` from `PATH`) previewed the same way; without `ffmpeg` the video
+preview is skipped (one-time warning). Videos are only thumbnailed when the
+file was downloaded (`look.auto_download_files` or `/cslack download`), not
+just for the preview.
 Custom emoji image URLs are cached under `data_dir/weeslack/emoji/` and
 previewed the same way on live messages (when `icat_enabled` is on).
 

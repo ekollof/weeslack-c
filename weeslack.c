@@ -3514,8 +3514,9 @@ weeslack_config_init(void)
         weeslack_config.file, weeslack_config.section_look,
         "icat_enabled", "boolean",
         "Show image previews via Kitty graphics (/icat from weechat-icat "
-        "icat.py). Only runs when the /icat command is registered — "
-        "never spams buffers if the script is not loaded",
+        "icat.py). Downloaded videos preview as their first frame "
+        "(<file>.frame.png via ffmpeg). Only runs when the /icat command "
+        "is registered — never spams buffers if the script is not loaded",
         NULL, 0, 0, "on", NULL, 0,
         NULL, NULL, NULL,
         NULL, NULL, NULL,

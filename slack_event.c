@@ -9961,6 +9961,67 @@ slack_event_is_image_path(const char *path)
             strcmp(ext, ".heic") == 0 || strcmp(ext, ".heif") == 0);
 }
 
+static int
+slack_event_is_video_mime(const char *mime)
+{
+    return (mime && strncmp(mime, "video/", 6) == 0);
+}
+
+static int
+slack_event_is_video_filetype(const char *ft)
+{
+    if (!ft || !ft[0])
+        return 0;
+    return (weechat_strcasecmp(ft, "mp4") == 0 ||
+            weechat_strcasecmp(ft, "m4v") == 0 ||
+            weechat_strcasecmp(ft, "mov") == 0 ||
+            weechat_strcasecmp(ft, "webm") == 0 ||
+            weechat_strcasecmp(ft, "mkv") == 0 ||
+            weechat_strcasecmp(ft, "avi") == 0 ||
+            weechat_strcasecmp(ft, "wmv") == 0 ||
+            weechat_strcasecmp(ft, "flv") == 0 ||
+            weechat_strcasecmp(ft, "mpeg") == 0 ||
+            weechat_strcasecmp(ft, "mpg") == 0 ||
+            weechat_strcasecmp(ft, "3gp") == 0 ||
+            weechat_strcasecmp(ft, "ogv") == 0);
+}
+
+static int
+slack_event_is_video_path(const char *path)
+{
+    const char *dot = NULL;
+    const char *p;
+    char ext[16];
+    size_t n;
+
+    if (!path || !path[0])
+        return 0;
+    for (p = path; *p && *p != '?'; p++)
+    {
+        if (*p == '.')
+            dot = p;
+    }
+    if (!dot || !dot[1])
+        return 0;
+    n = 0;
+    for (p = dot; *p && *p != '?' && n + 1 < sizeof(ext); p++)
+        ext[n++] = (char)((*p >= 'A' && *p <= 'Z') ? *p + 32 : *p);
+    ext[n] = '\0';
+    return (strcmp(ext, ".mp4") == 0 || strcmp(ext, ".m4v") == 0 ||
+            strcmp(ext, ".mov") == 0 || strcmp(ext, ".webm") == 0 ||
+            strcmp(ext, ".mkv") == 0 || strcmp(ext, ".avi") == 0 ||
+            strcmp(ext, ".wmv") == 0 || strcmp(ext, ".flv") == 0 ||
+            strcmp(ext, ".mpeg") == 0 || strcmp(ext, ".mpg") == 0 ||
+            strcmp(ext, ".3gp") == 0 || strcmp(ext, ".ogv") == 0);
+}
+
+static int
+slack_event_is_video(const char *path, const char *mimetype)
+{
+    return slack_event_is_video_mime(mimetype) ||
+           slack_event_is_video_path(path);
+}
+
 /* PNG / JPEG pixel size for /icat -columns/-rows (Xepher util). */
 static void
 slack_event_read_image_dimensions(const char *path,
@@ -10112,6 +10173,222 @@ slack_event_icat_queue_ensure_timer(void)
                                        NULL, NULL);
 }
 
+/* ---- Video previews: first frame → PNG → /icat ---- */
+
+#define SLACK_VIDEO_THUMB_SUFFIX ".frame.png"
+#define SLACK_VIDEO_THUMB_TIMEOUT_MS 20000
+#define SLACK_VIDEO_THUMB_MAX 640
+
+static int
+slack_event_video_thumb_path(const char *video, char *out, size_t out_size)
+{
+    int n;
+
+    if (!video || !video[0] || !out || out_size == 0)
+        return 0;
+    n = snprintf(out, out_size, "%s" SLACK_VIDEO_THUMB_SUFFIX, video);
+    return (n > 0 && (size_t)n < out_size);
+}
+
+/* ffmpeg is only needed for video frames; probe PATH once and cache. */
+static int
+slack_event_ffmpeg_available(void)
+{
+    static int cached = -1;
+    const char *env;
+    char *paths, *p, *next;
+    char cand[768];
+    struct stat st;
+
+    if (cached >= 0)
+        return cached;
+    cached = 0;
+
+    env = getenv("PATH");
+    if (!env || !env[0])
+        return 0;
+    paths = strdup(env);
+    if (!paths)
+        return 0;
+
+    for (p = paths; p; p = next)
+    {
+        next = strchr(p, ':');
+        if (next)
+            *next++ = '\0';
+        if (!p[0])
+            snprintf(cand, sizeof(cand), "./ffmpeg");
+        else
+            snprintf(cand, sizeof(cand), "%s/ffmpeg", p);
+        if (stat(cand, &st) == 0 && S_ISREG(st.st_mode) &&
+            access(cand, X_OK) == 0)
+        {
+            cached = 1;
+            break;
+        }
+        if (!next)
+            break;
+    }
+    free(paths);
+    return cached;
+}
+
+static void
+slack_event_video_warn_no_ffmpeg(struct t_gui_buffer *buffer)
+{
+    static int warned;
+
+    if (warned)
+        return;
+    warned = 1;
+    weechat_printf(buffer,
+                    "%sweeslack: video preview needs ffmpeg in PATH — "
+                    "skipping video thumbnails",
+                    weechat_prefix("error"));
+}
+
+static int
+slack_event_video_preview_wanted(struct t_gui_buffer *buffer)
+{
+    if (!weechat_config_boolean(weeslack_config.icat_enabled))
+        return 0;
+    return slack_event_icat_available(buffer);
+}
+
+struct t_slack_video_thumb
+{
+    struct t_gui_buffer *buffer;
+    char *thumb;
+    struct t_slack_hist_gate *gate;
+    int preview; /* 1 = /icat once the frame exists (live path) */
+};
+
+static int
+slack_event_video_thumb_done(const void *pointer, void *data,
+                              const char *command, int return_code,
+                              const char *out, const char *err)
+{
+    struct t_slack_video_thumb *ctx = (void *)pointer;
+    struct stat st;
+    int ok = 0;
+
+    (void)data;
+    (void)command;
+    (void)out;
+    (void)err;
+
+    if (!ctx)
+        return WEECHAT_RC_OK;
+
+    if (return_code == 0 && ctx->thumb &&
+        stat(ctx->thumb, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+        ok = 1;
+    if (!ok && ctx->thumb)
+        unlink(ctx->thumb); /* partial frame */
+    if (ok && ctx->preview && ctx->buffer &&
+        slack_buffer_search(ctx->buffer))
+        slack_event_try_icat_preview(ctx->buffer, ctx->thumb, "image/png");
+
+    if (ctx->gate)
+        slack_event_hist_gate_done_one(ctx->gate);
+
+    free(ctx->thumb);
+    free(ctx);
+    return WEECHAT_RC_OK;
+}
+
+/*
+ * Extract <video>.frame.png with ffmpeg (first decoded frame).
+ *
+ * Returns 1 only when a background job started and took ownership of the
+ * gate (the callback releases it). Returns 0 when nothing was started, so
+ * the caller keeps/releases its own gate slot. History prep holds the gate
+ * until the frame exists, so phase 2 can /icat right under the [file] line.
+ */
+static int
+slack_event_video_thumb_start(struct t_gui_buffer *buffer, const char *video,
+                               struct t_slack_hist_gate *gate, int preview)
+{
+    char thumb[1024];
+    char scale[96];
+    struct stat st;
+    struct t_slack_video_thumb *ctx;
+    struct t_hashtable *options;
+    struct t_hook *hook;
+    int sn;
+
+    if (!video || !video[0])
+        return 0;
+    if (!slack_event_video_thumb_path(video, thumb, sizeof(thumb)))
+        return 0;
+    sn = snprintf(scale, sizeof(scale),
+                  "scale=%d:%d:force_original_aspect_ratio=decrease",
+                  SLACK_VIDEO_THUMB_MAX, SLACK_VIDEO_THUMB_MAX);
+    if (sn < 0 || (size_t)sn >= sizeof(scale))
+        return 0;
+
+    if (stat(thumb, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+    {
+        if (preview && buffer)
+            slack_event_try_icat_preview(buffer, thumb, "image/png");
+        return 0;
+    }
+
+    if (!slack_event_ffmpeg_available())
+    {
+        slack_event_video_warn_no_ffmpeg(buffer);
+        return 0;
+    }
+
+    ctx = calloc(1, sizeof(*ctx));
+    if (!ctx)
+        return 0;
+    ctx->buffer = buffer;
+    ctx->thumb = strdup(thumb);
+    ctx->gate = gate;
+    ctx->preview = preview ? 1 : 0;
+    if (!ctx->thumb)
+    {
+        free(ctx);
+        return 0;
+    }
+
+    options = weechat_hashtable_new(16, WEECHAT_HASHTABLE_STRING,
+                                    WEECHAT_HASHTABLE_STRING, NULL, NULL);
+    if (!options)
+    {
+        free(ctx->thumb);
+        free(ctx);
+        return 0;
+    }
+    /* Explicit argv: paths with spaces/quotes stay literal. */
+    weechat_hashtable_set(options, "arg1", "-nostdin");
+    weechat_hashtable_set(options, "arg2", "-y");
+    weechat_hashtable_set(options, "arg3", "-v");
+    weechat_hashtable_set(options, "arg4", "error");
+    weechat_hashtable_set(options, "arg5", "-i");
+    weechat_hashtable_set(options, "arg6", video);
+    weechat_hashtable_set(options, "arg7", "-frames:v");
+    weechat_hashtable_set(options, "arg8", "1");
+    weechat_hashtable_set(options, "arg9", "-an");
+    weechat_hashtable_set(options, "arg10", "-vf");
+    weechat_hashtable_set(options, "arg11", scale);
+    weechat_hashtable_set(options, "arg12", thumb);
+
+    hook = weechat_hook_process_hashtable("ffmpeg", options,
+                                            SLACK_VIDEO_THUMB_TIMEOUT_MS,
+                                            &slack_event_video_thumb_done,
+                                            ctx, NULL);
+    weechat_hashtable_free(options);
+    if (!hook)
+    {
+        free(ctx->thumb);
+        free(ctx);
+        return 0;
+    }
+    return 1;
+}
+
 static void
 slack_event_try_icat_preview(struct t_gui_buffer *buffer, const char *path,
                               const char *mimetype)
@@ -10133,7 +10410,21 @@ slack_event_try_icat_preview(struct t_gui_buffer *buffer, const char *path,
         return;
     if (!slack_event_is_image_mime(mimetype) &&
         !slack_event_is_image_path(path))
-        return;
+    {
+        char thumb[1024];
+
+        /*
+         * Videos preview as their extracted first frame. History prep /
+         * live download creates <video>.frame.png; without it there is
+         * nothing to show yet.
+         */
+        if (!slack_event_is_video(path, mimetype))
+            return;
+        if (!slack_event_video_thumb_path(path, thumb, sizeof(thumb)))
+            return;
+        path = thumb;
+        mimetype = "image/png";
+    }
     /* Buffer must still be a live weeslack buffer (not freed/reused). */
     if (!slack_buffer_search(buffer))
         return;
@@ -10663,6 +10954,7 @@ slack_event_download_done(void *user_data, int ok, long http_code)
 {
     struct t_slack_dl_ctx *ctx = user_data;
     struct t_slack_hist_gate *gate = NULL;
+    int thumb_job = 0;
 
     if (!ctx)
         return;
@@ -10671,11 +10963,24 @@ slack_event_download_done(void *user_data, int ok, long http_code)
 
     if (ok)
     {
+        int is_video = slack_event_is_video(ctx->path, ctx->mimetype);
+
         /* History prep reports paths when its messages are painted later. */
         if (!ctx->hist_gate)
             slack_event_download_show_path(ctx->buffer, ctx->path);
-        /* Kitty preview only after local file exists (Slack needs auth). */
-        if (!ctx->skip_icat)
+        /*
+         * Kitty preview only after local file exists (Slack needs auth).
+         * Videos show an ffmpeg first-frame thumbnail instead. History
+         * prep hands the gate to the thumbnail job so phase 2 can /icat
+         * under the [file] line in order.
+         */
+        if (is_video && (ctx->hist_gate || !ctx->skip_icat) &&
+            slack_event_video_preview_wanted(ctx->buffer))
+        {
+            thumb_job = slack_event_video_thumb_start(
+                ctx->buffer, ctx->path, ctx->hist_gate, ctx->hist_gate ? 0 : 1);
+        }
+        else if (!ctx->skip_icat)
             slack_event_try_icat_preview(ctx->buffer, ctx->path, ctx->mimetype);
     }
     else
@@ -10697,7 +11002,7 @@ slack_event_download_done(void *user_data, int ok, long http_code)
     /* Start any downloads that waited for a multi slot. */
     slack_event_dl_pending_pump();
 
-    if (gate)
+    if (gate && !thumb_job)
         slack_event_hist_gate_done_one(gate);
 }
 
@@ -11484,6 +11789,7 @@ slack_event_history_prep_message_files(struct t_weeslack_workspace *workspace,
         const char *file_id = NULL;
         char preferred[256];
         int is_image;
+        int is_video;
 
         if (!f)
             continue;
@@ -11537,6 +11843,10 @@ slack_event_history_prep_message_files(struct t_weeslack_workspace *workspace,
                    slack_event_is_image_filetype(filetype) ||
                    slack_event_is_image_path(preferred[0] ? preferred : url) ||
                    slack_event_is_image_path(name ? name : "");
+        is_video = slack_event_is_video_mime(mimetype) ||
+                   slack_event_is_video_filetype(filetype) ||
+                   slack_event_is_video_path(preferred[0] ? preferred : url) ||
+                   slack_event_is_video_path(name ? name : "");
         if (!auto_all && !is_image)
             continue;
 
@@ -11599,6 +11909,17 @@ slack_event_history_prep_message_files(struct t_weeslack_workspace *workspace,
             }
             if (have)
             {
+                /*
+                 * Video already on disk: make the first-frame thumbnail now
+                 * and hold the gate until ffmpeg finishes, so phase 2 can
+                 * /icat under the [file] line.
+                 */
+                if (is_video && slack_event_video_preview_wanted(buffer))
+                {
+                    gate->remaining++;
+                    if (!slack_event_video_thumb_start(buffer, probe, gate, 0))
+                        slack_event_hist_gate_done_one(gate);
+                }
                 n++;
                 continue; /* phase 2 will /icat from disk */
             }
