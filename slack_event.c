@@ -10190,6 +10190,25 @@ slack_event_video_thumb_path(const char *video, char *out, size_t out_size)
     return (n > 0 && (size_t)n < out_size);
 }
 
+/*
+ * A cached frame is only valid for the video file it came from: a re-download
+ * or a replaced file must not show the old thumbnail. mtime is enough (the
+ * frame is always written after its source).
+ */
+static int
+slack_event_video_thumb_fresh(const char *video, const char *thumb)
+{
+    struct stat vs, ts;
+
+    if (!video || !thumb || !video[0] || !thumb[0])
+        return 0;
+    if (stat(video, &vs) != 0 || !S_ISREG(vs.st_mode) || vs.st_size <= 0)
+        return 0;
+    if (stat(thumb, &ts) != 0 || !S_ISREG(ts.st_mode) || ts.st_size <= 0)
+        return 0;
+    return ts.st_mtime >= vs.st_mtime;
+}
+
 /* ffmpeg is only needed for video frames; probe PATH once and cache. */
 static int
 slack_event_ffmpeg_available(void)
@@ -10311,7 +10330,6 @@ slack_event_video_thumb_start(struct t_gui_buffer *buffer, const char *video,
 {
     char thumb[1024];
     char scale[96];
-    struct stat st;
     struct t_slack_video_thumb *ctx;
     struct t_hashtable *options;
     struct t_hook *hook;
@@ -10327,7 +10345,7 @@ slack_event_video_thumb_start(struct t_gui_buffer *buffer, const char *video,
     if (sn < 0 || (size_t)sn >= sizeof(scale))
         return 0;
 
-    if (stat(thumb, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+    if (slack_event_video_thumb_fresh(video, thumb))
     {
         if (preview && buffer)
             slack_event_try_icat_preview(buffer, thumb, "image/png");
@@ -10422,6 +10440,8 @@ slack_event_try_icat_preview(struct t_gui_buffer *buffer, const char *path,
             return;
         if (!slack_event_video_thumb_path(path, thumb, sizeof(thumb)))
             return;
+        if (!slack_event_video_thumb_fresh(path, thumb))
+            return; /* prep/download rebuilds stale frames */
         path = thumb;
         mimetype = "image/png";
     }
