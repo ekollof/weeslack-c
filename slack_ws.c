@@ -5,7 +5,9 @@
 #include <assert.h>
 #include <errno.h>
 #include <sys/socket.h>
+#include <arpa/inet.h>
 #include <openssl/ssl.h>
+#include <openssl/opensslv.h>
 #include <openssl/err.h>
 #include <openssl/bio.h>
 #include <openssl/rand.h>
@@ -1021,10 +1023,21 @@ slack_ws_connect_cb(const void *pointer, void *data,
             SSL_set_fd(ws->ssl, sock);
             SSL_set_connect_state(ws->ssl);
 
-            /* SNI + hostname verification for Slack hosts */
+            /* SNI + hostname verification for Slack hosts.
+               OpenSSL 4.0 deprecates SSL_set1_host in favour of the split
+               DNS/IP APIs. LibreSSL (and pre-1.1.0 OpenSSL) only provide
+               SSL_set1_host, so keep that path where the new APIs are
+               unavailable. OpenSSL >= 1.1.0 (incl. 3.x and 4.x) has both. */
             {
                 char verify_host[256];
                 size_t vlen = strlen(host);
+#if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && \
+    !defined(OPENSSL_IS_AWSLC) && \
+    (defined(OPENSSL_VERSION_MAJOR) || \
+     (defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10100000L))
+                unsigned char ipbuf[16];
+                int is_ip;
+#endif
                 /* strip brackets for verification */
                 if (vlen >= 2 && host[0] == '[' && host[vlen - 1] == ']')
                 {
@@ -1042,6 +1055,33 @@ slack_ws_connect_cb(const void *pointer, void *data,
                 {
                     snprintf(verify_host, sizeof(verify_host), "%s", host);
                 }
+#if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && \
+    !defined(OPENSSL_IS_AWSLC) && \
+    (defined(OPENSSL_VERSION_MAJOR) || \
+     (defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10100000L))
+                is_ip = (inet_pton(AF_INET, verify_host, ipbuf) == 1 ||
+                         inet_pton(AF_INET6, verify_host, ipbuf) == 1);
+                if (is_ip)
+                {
+                    /* SNI is DNS-only; skip it for IP literals */
+                    if (!SSL_set1_ipaddr(ws->ssl, verify_host))
+                    {
+                        SLACK_WS_PRINTF(ws->workspace,
+                                        "%sweeslack: SSL_set1_ipaddr failed for %s",
+                                        weechat_prefix("error"), verify_host);
+                    }
+                }
+                else
+                {
+                    SSL_set_tlsext_host_name(ws->ssl, verify_host);
+                    if (!SSL_set1_dnsname(ws->ssl, verify_host))
+                    {
+                        SLACK_WS_PRINTF(ws->workspace,
+                                        "%sweeslack: SSL_set1_dnsname failed for %s",
+                                        weechat_prefix("error"), verify_host);
+                    }
+                }
+#else
                 SSL_set_tlsext_host_name(ws->ssl, verify_host);
                 SSL_set1_host(ws->ssl, verify_host);
                 {
@@ -1049,6 +1089,7 @@ slack_ws_connect_cb(const void *pointer, void *data,
                     if (pm)
                         X509_VERIFY_PARAM_set1_host(pm, verify_host, 0);
                 }
+#endif
             }
             ws->tls_handshake_done = 0;
         }
